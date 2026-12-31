@@ -11,15 +11,23 @@ import type {
   UnidadMedida,
 } from './types.ts'
 
-export const seguridadReportes = sqliteTable('seguridad_reportes', {
-  id: integer('id').primaryKey(),
-  pinHash: text('pin_hash').notNull(),
+export const appSettings = sqliteTable('app_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
   actualizadoEn: text('actualizado_en').notNull(),
 })
 
-export const seguridadCuentas = sqliteTable('seguridad_cuentas', {
+export const seguridad = sqliteTable('seguridad', {
   id: integer('id').primaryKey(),
-  pinHash: text('pin_hash').notNull(),
+  recoveryId: text('recovery_id').notNull().default(''),
+  pinHash: text('pin_hash'),
+  passwordConfigured: integer('password_configured', { mode: 'boolean' }).notNull().default(false),
+  protectionsInitialized: integer('protections_initialized', { mode: 'boolean' }).notNull().default(false),
+  configuracionInicialMostrada: integer('configuracion_inicial_mostrada', { mode: 'boolean' }).notNull().default(false),
+  proteccionesJson: text('protecciones_json').notNull().default('{"reportes":false,"cuentasCorrientes":false,"anularVentas":false,"eliminarProductos":false,"eliminarLotes":false,"eliminarCategorias":false,"eliminarMarcas":false}'),
+  failedAttempts: integer('failed_attempts').notNull().default(0),
+  lockoutLevel: integer('lockout_level').notNull().default(0),
+  lockedUntil: integer('locked_until'),
   actualizadoEn: text('actualizado_en').notNull(),
 })
 
@@ -27,7 +35,7 @@ export const negocio = sqliteTable('negocio', {
   id: integer('id').primaryKey(),
   nombre: text('nombre'),
   logoPath: text('logo_path'),
-  passwordHash: text('password_hash'),
+  creadoEn: text('creado_en'),
   actualizadoEn: text('actualizado_en').notNull(),
 })
 
@@ -129,6 +137,8 @@ export const ventas = sqliteTable('ventas', {
   impuesto: real('impuesto').notNull().default(0),
   total: real('total').notNull(),
   estado: text('estado').$type<EstadoVenta>().notNull().default('completada'),
+  motivoAnulacion: text('motivo_anulacion'),
+  anuladoEn: text('anulado_en'),
   fechaHora: text('fecha_hora').notNull(),
 })
 
@@ -197,6 +207,8 @@ export const movimientosStock = sqliteTable(
     ventaId: integer('venta_id').references(() => ventas.id),
     tipo: text('tipo').$type<TipoMovimientoStock>().notNull(),
     cantidad: real('cantidad').notNull(),
+    costoUnitarioReferencia: real('costo_unitario_referencia'),
+    fuenteCostoMerma: text('fuente_costo_merma').$type<'lote' | 'referencia'>(),
     stockAnterior: real('stock_anterior'),
     stockPosterior: real('stock_posterior'),
     motivo: text('motivo'),

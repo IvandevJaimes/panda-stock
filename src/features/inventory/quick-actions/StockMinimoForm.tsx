@@ -3,6 +3,7 @@ import { useForm, useWatch } from "react-hook-form";
 import { toast } from "sonner";
 import { Input } from "../../../components/ui/Input";
 import { productosService } from "../../../services/productos.service";
+import { useNotificacionesStore } from "../../../stores/notificaciones.store";
 import type { Producto } from "../../../../electron/db/types";
 import { HeaderMini } from "./HeaderMini";
 import { ACCION_LABEL, FORM_ID, noSpinnersClass } from "./types";
@@ -18,6 +19,7 @@ interface StockMinimoFormProps {
   onSuccess: () => void;
   onSubmittingChange: (submitting: boolean) => void;
   onCanSaveChange?: (canSave: boolean) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function StockMinimoForm({
@@ -27,6 +29,7 @@ export function StockMinimoForm({
   onSuccess,
   onSubmittingChange,
   onCanSaveChange,
+  onDirtyChange,
 }: StockMinimoFormProps) {
   const {
     register,
@@ -46,14 +49,20 @@ export function StockMinimoForm({
       0,
       Math.round(Number(stockMinimo) || 0),
     );
-    onCanSaveChange?.(valorNormalizado !== stockMinimoInicial);
-  }, [stockMinimo, stockMinimoInicial, onCanSaveChange]);
+    const huboCambios = valorNormalizado !== stockMinimoInicial;
+    onCanSaveChange?.(huboCambios);
+    onDirtyChange?.(huboCambios);
+  }, [stockMinimo, stockMinimoInicial, onCanSaveChange, onDirtyChange]);
 
   const onSubmit = async (data: StockMinimoValues) => {
     onSubmittingChange(true);
     const valor = Math.max(0, Math.round(Number(data.stockMinimo) || 0));
     try {
       await productosService.updateStockMinimo(producto.id, valor);
+      useNotificacionesStore.getState().registrarStockInicial(
+        producto.id,
+        producto.stockActual,
+      );
       toast.success(
         valor > 0
           ? `Stock mínimo actualizado a ${valor}`

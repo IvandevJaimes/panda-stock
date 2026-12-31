@@ -1,9 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
-  ArrowDownLeft,
-  ArrowDownRight,
-  ArrowUpRight,
+  ArrowRight,
   Barcode,
   Boxes,
   CalendarDays,
@@ -17,14 +15,13 @@ import {
   PackageX,
   Pencil,
   Plus,
-  RotateCcw,
-  ShoppingCart,
   Trash2,
   TrendingDown,
   TrendingUp,
   XCircle,
   type LucideIcon,
 } from "lucide-react";
+import { useNavigate } from "react-router-dom";
 import { TabsModal, type TabsModalTab } from "../../components/ui/TabsModal";
 import { Button } from "../../components/ui/Button";
 import { EmptyStateCompact } from "../../components/ui/EmptyStateCompact";
@@ -35,11 +32,12 @@ import { lotesService } from "../../services/lotes.service";
 import { movimientosService } from "../../services/movimientos.service";
 import { ConfirmarPerdidaModal } from "./ConfirmarPerdidaModal";
 import { ToggleActivoProducto } from "./ToggleActivoProducto";
+import { MOVIMIENTO_CONFIG } from "./movementVisuals";
 import {
   DETALLE_DIAS_VENCER,
   esLoteVencido,
   esStockBajo,
-  estadoLoteActivoBadge,
+  estadosLoteActivoBadges,
   getLoteActivo,
   relativeTextVencimiento,
   tintPanelLoteActivo,
@@ -48,7 +46,6 @@ import type {
   Lote,
   MovimientoStock,
   Producto,
-  TipoMovimientoStock,
 } from "../../../electron/db/types";
 
 // Preparación para el historial de auditoría (kardex) de la sección Movimientos:
@@ -74,73 +71,6 @@ export interface ProductDetailModalProps {
   /** Se invoca cuando una mutación en lotes/acciones rápidas altera datos del producto */
   onMutated?: () => void;
 }
-
-const MOVIMIENTO_CONFIG: Record<
-  TipoMovimientoStock,
-  {
-    label: string;
-    signo: 1 | -1;
-    icon: LucideIcon;
-    iconClases: string;
-    badgeClases: string;
-    cantidadClases: string;
-  }
-> = {
-  entrada: {
-    label: "Entrada",
-    signo: 1,
-    icon: ArrowDownLeft,
-    iconClases: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
-    badgeClases:
-      "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-300",
-    cantidadClases: "text-emerald-600 dark:text-emerald-400",
-  },
-  venta: {
-    label: "Venta",
-    signo: -1,
-    icon: ShoppingCart,
-    iconClases: "bg-sky-500/10 text-sky-600 dark:text-sky-400",
-    badgeClases:
-      "border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-900/50 dark:bg-sky-950/40 dark:text-sky-300",
-    cantidadClases: "text-sky-600 dark:text-sky-400",
-  },
-  ajuste_positivo: {
-    label: "Ajuste positivo",
-    signo: 1,
-    icon: ArrowUpRight,
-    iconClases: "bg-amber-500/10 text-amber-600 dark:text-amber-400",
-    badgeClases:
-      "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-300",
-    cantidadClases: "text-amber-600 dark:text-amber-400",
-  },
-  ajuste_negativo: {
-    label: "Ajuste negativo",
-    signo: -1,
-    icon: ArrowDownRight,
-    iconClases: "bg-amber-500/10 text-amber-600 dark:text-amber-400",
-    badgeClases:
-      "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-300",
-    cantidadClases: "text-amber-600 dark:text-amber-400",
-  },
-  merma: {
-    label: "Merma",
-    signo: -1,
-    icon: PackageX,
-    iconClases: "bg-red-500/10 text-red-600 dark:text-red-400",
-    badgeClases:
-      "border-red-200 bg-red-50 text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300",
-    cantidadClases: "text-red-600 dark:text-red-400",
-  },
-  devolucion: {
-    label: "Devolución",
-    signo: 1,
-    icon: RotateCcw,
-    iconClases: "bg-violet-500/10 text-violet-600 dark:text-violet-400",
-    badgeClases:
-      "border-violet-200 bg-violet-50 text-violet-700 dark:border-violet-900/50 dark:bg-violet-950/40 dark:text-violet-300",
-    cantidadClases: "text-violet-600 dark:text-violet-400",
-  },
-};
 
 function formatearPrecio(valor: number): string {
   return `$${valor.toFixed(2)}`;
@@ -254,6 +184,33 @@ function EstadoStock({
   );
 }
 
+function BadgesEstadoLoteActivo({
+  fechaVence,
+  stockBajo,
+  compacto = false,
+}: {
+  fechaVence: string | null;
+  stockBajo: boolean;
+  compacto?: boolean;
+}) {
+  const badges = estadosLoteActivoBadges(fechaVence, stockBajo);
+  return (
+    <div className={cn("flex shrink-0 flex-wrap items-center", compacto ? "gap-1" : "gap-1.5")}>
+      {badges.map((badge) => (
+        <span
+          key={badge.label}
+          className={cn(
+            "inline-flex min-h-3.5 items-center whitespace-nowrap rounded-full border px-2 py-0 text-[9px] font-semibold leading-3 sm:text-[10px]",
+            badge.clases,
+          )}
+        >
+          {badge.label}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export function ProductDetailModal({
   isOpen,
   product,
@@ -266,6 +223,7 @@ export function ProductDetailModal({
   onAgregarInventario,
   onMutated,
 }: ProductDetailModalProps) {
+  const navigate = useNavigate();
   const [lotes, setLotes] = useState<Lote[] | null>(null);
   const [perdidaSeleccion, setPerdidaSeleccion] = useState<Lote | null>(null);
   const [movimientos, setMovimientos] = useState<MovimientoStock[] | null>(
@@ -313,16 +271,25 @@ export function ProductDetailModal({
     .split(",")
     .map((codigo) => codigo.trim())
     .filter(Boolean);
+  const loteActivo = getLoteActivo(lotes);
+  const costoUnitarioActual = loteActivo?.costoUnitario ?? null;
+  const valorInventario =
+    lotes?.reduce(
+      (total, lote) => total + lote.cantidadActual * lote.costoUnitario,
+      0,
+    ) ?? null;
   const precioMayoreo =
     product.precioVenta > 0 ? product.precioVenta * 0.9 : null;
-  const margenDelta = product.precioVenta - (product.costo ?? 0);
+  const margenDelta =
+    costoUnitarioActual === null
+      ? null
+      : product.precioVenta - costoUnitarioActual;
   const margenPorcentaje =
-    (product.costo ?? 0) > 0
-      ? (margenDelta / (product.costo ?? 0)) * 100
+    costoUnitarioActual !== null && costoUnitarioActual > 0 && margenDelta !== null
+      ? (margenDelta / costoUnitarioActual) * 100
       : null;
-  const margenEsGanancia = margenDelta > 0;
+  const margenEsGanancia = margenDelta !== null && margenDelta > 0;
 
-  const loteActivo = getLoteActivo(lotes);
   const loteIdentidad = loteActivo
     ? (loteActivo.numeroLote ?? `Lote #${loteActivo.id}`)
     : null;
@@ -471,24 +438,10 @@ Lote activo
                       </span>
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    {(() => {
-                      const badge = estadoLoteActivoBadge(
-                        loteActivo.fechaVence,
-                        productoStockBajo,
-                      );
-                      return (
-                        <span
-                          className={cn(
-                            "inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[10px] font-semibold",
-                            badge.clases,
-                          )}
-                        >
-                          {badge.label}
-                        </span>
-                      );
-                    })()}
-                  </div>
+                  <BadgesEstadoLoteActivo
+                    fechaVence={loteActivo.fechaVence}
+                    stockBajo={productoStockBajo}
+                  />
                 </div>
 
                 <div className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-200/60 pt-3 dark:border-slate-800">
@@ -588,13 +541,17 @@ Lote activo
             <SectionTitle icon={DollarSign}>Precios y costos</SectionTitle>
             <dl className="grid grid-cols-3 gap-y-3 gap-x-6">
               <Dato etiqueta="Costo unitario" className="tabular-nums">
-                {formatearPrecio(product.costo)}
+                {costoUnitarioActual === null
+                  ? "—"
+                  : formatearPrecio(costoUnitarioActual)}
               </Dato>
               <Dato
                 etiqueta="Precio de venta"
                 className={cn(
                   "text-base font-bold",
-                  margenEsGanancia
+                  margenDelta === null
+                    ? "text-slate-800 dark:text-slate-100"
+                    : margenEsGanancia
                     ? "text-emerald-600 dark:text-emerald-400"
                     : "text-red-600 dark:text-red-400",
                 )}
@@ -605,19 +562,23 @@ Lote activo
                 {precioMayoreo !== null ? formatearPrecio(precioMayoreo) : "—"}
               </Dato>
               <Dato etiqueta="Valor del inventario">
-                {formatearPrecio(product.stockActual * (product.costo ?? 0))}
+                {valorInventario === null
+                  ? "—"
+                  : formatearPrecio(valorInventario)}
               </Dato>
               <Dato
                 etiqueta="Margen de ganancia"
                 className={cn(
                   "tabular-nums",
-                  margenEsGanancia
-                    ? "text-emerald-600 dark:text-emerald-400"
-                    : "text-red-600 dark:text-red-400",
+                  margenDelta === null
+                    ? ""
+                    : margenEsGanancia
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-red-600 dark:text-red-400",
                 )}
               >
                 <span className="inline-flex items-center gap-1">
-                  {margenEsGanancia ? (
+                  {margenDelta === null ? null : margenEsGanancia ? (
                     <TrendingUp
                       className="h-3.5 w-3.5 shrink-0 text-emerald-500 dark:text-emerald-400"
                       aria-hidden
@@ -628,12 +589,18 @@ Lote activo
                       aria-hidden
                     />
                   )}
-                  {margenPorcentaje !== null
-                    ? `${margenPorcentaje.toFixed(1).replace(/\.0$/, "")}%`
-                    : "—"}
-                  {" · "}
-                  {margenDelta > 0 ? "+" : ""}
-                  {formatearPrecio(margenDelta)}
+                  {margenDelta === null ? (
+                    "—"
+                  ) : (
+                    <>
+                      {margenPorcentaje !== null
+                        ? `${margenPorcentaje.toFixed(1).replace(/\.0$/, "")}%`
+                        : "—"}
+                      {" · "}
+                      {margenDelta > 0 ? "+" : ""}
+                      {formatearPrecio(margenDelta)}
+                    </>
+                  )}
                 </span>
               </Dato>
             </dl>
@@ -682,8 +649,9 @@ Lote activo
               description="Las entradas, salidas y ajustes manuales de stock de este producto se registrarán aquí automáticamente."
             />
           ) : (
-            <ul className="flex flex-col gap-2">
-              {movimientos.map((movimiento) => {
+            <>
+              <ul className="flex flex-col gap-2">
+              {movimientos.slice(0, 20).map((movimiento) => {
                 const config =
                   MOVIMIENTO_CONFIG[movimiento.tipo] ??
                   MOVIMIENTO_CONFIG.entrada;
@@ -758,7 +726,27 @@ Lote activo
                   </li>
                 );
               })}
-            </ul>
+              </ul>
+              {movimientos.length > 20 && (
+                <div className="mt-4 flex justify-center">
+                  <Button
+                    variant="primary"
+                    icon={<ArrowRight className="h-4 w-4" aria-hidden="true" />}
+                    onClick={() => {
+                      onClose();
+                      const params = new URLSearchParams({
+                        tab: "movimientos",
+                        producto: product.nombre,
+                        scroll: "movimientos",
+                      });
+                      navigate(`/reports?${params.toString()}`);
+                    }}
+                  >
+                    Ver más
+                  </Button>
+                </div>
+              )}
+            </>
           )}
         </>
       ),
@@ -771,6 +759,7 @@ Lote activo
         isOpen={isOpen}
         onClose={onClose}
         title="Detalle del producto"
+        headerIcon={<Boxes className="h-4 w-4" />}
         tabs={pestanas}
         maxWidth="max-w-2xl"
         headerExtra={
@@ -831,23 +820,13 @@ Lote activo
                   Vence: {formatearFecha(loteActivo.fechaVence)}
                 </span>
               )}
-              {loteActivo &&
-                (() => {
-                  const badge = estadoLoteActivoBadge(
-                    loteActivo.fechaVence,
-                    productoStockBajo,
-                  );
-                  return (
-                    <span
-                      className={cn(
-                        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold",
-                        badge.clases,
-                      )}
-                    >
-                      {badge.label}
-                    </span>
-                  );
-                })()}
+              {loteActivo && (
+                <BadgesEstadoLoteActivo
+                  fechaVence={loteActivo.fechaVence}
+                  stockBajo={productoStockBajo}
+                  compacto
+                />
+              )}
             </div>
           </div>
         }

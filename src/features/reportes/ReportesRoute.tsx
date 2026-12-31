@@ -19,11 +19,11 @@ const ReportesPage = lazy(() =>
 )
 
 export function ReportesRoute() {
-  const { estado, unlock } = useGateContrasena()
+  const { estado, unlock } = useGateContrasena('reportes')
   const navigate = useNavigate()
 
   if (estado === 'chequeando') {
-    return <LoadingState title="Verificando..." />
+    return <LoadingState title="Verificando..." fullPage />
   }
 
   if (estado === 'bloqueado') {
@@ -31,7 +31,7 @@ export function ReportesRoute() {
       <ModalContrasena
         titulo="Reportes bloqueados"
         subtitulo="Ingresá tu contraseña para verlos."
-        onSubmit={(contrasena) => seguridadService.verifyPin(contrasena)}
+        onSubmit={(contrasena) => seguridadService.verifyPin(contrasena, 'reportes')}
         onSuccess={unlock}
         onCancelar={() => navigate('/pos', { replace: true })}
       />
@@ -39,7 +39,7 @@ export function ReportesRoute() {
   }
 
   return (
-    <Suspense fallback={<LoadingState title="Cargando reportes..." />}>
+    <Suspense fallback={<LoadingState title="Cargando reportes..." fullPage />}>
       <ReportesPage />
     </Suspense>
   )

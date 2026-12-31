@@ -63,14 +63,33 @@ function useDropdownMenu(): DropdownMenuContextValue {
 
 export interface DropdownMenuProps {
   placement?: DropdownMenuPlacement;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   children: ReactNode;
 }
 
 export function DropdownMenu({
   placement = "bottom-end",
+  open: openProp,
+  onOpenChange,
   children,
 }: DropdownMenuProps) {
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const isControlled = openProp !== undefined;
+  const open = isControlled ? openProp : internalOpen;
+
+  const setOpen = useCallback<Dispatch<SetStateAction<boolean>>>(
+    (value) => {
+      const nextOpen =
+        typeof value === "function" ? value(open) : value;
+      if (!isControlled) {
+        setInternalOpen(nextOpen);
+      }
+      onOpenChange?.(nextOpen);
+    },
+    [isControlled, open, onOpenChange],
+  );
+
   const wrapperRef = useRef<HTMLDivElement>(null);
 
   // Cierre al hacer clic fuera y cierre con tecla ESC.
@@ -95,7 +114,7 @@ export function DropdownMenu({
       document.removeEventListener("pointerdown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open]);
+  }, [open, setOpen]);
 
   return (
     <DropdownMenuContext.Provider
@@ -318,13 +337,9 @@ export function DropdownMenuContent({
     return () => window.clearTimeout(timeout);
   }, [open, mounted]);
 
-  // Desmonta recién cuando el fade de salida termina. Ignora los transitionend
-  // de los items (hover: transition-colors) verificando que el origen sea el panel.
-  const handleTransitionEnd = (event: React.TransitionEvent<HTMLDivElement>) => {
-    if (open || !mounted) return;
-    if (event.target !== event.currentTarget) return;
-    setMounted(false);
-  };
+  // Desmonta recién cuando termina el timer.
+  // Quitamos onTransitionEnd porque en React a veces dispara prematuramente
+  // por otras propiedades css o desincronización, causando parpadeos.
 
   if (!mounted) return null;
 
@@ -334,7 +349,6 @@ export function DropdownMenuContent({
       role="menu"
       onPointerDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
-      onTransitionEnd={handleTransitionEnd}
       style={{
         left: coords?.left ?? 0,
         top: coords?.top ?? 0,
@@ -343,12 +357,11 @@ export function DropdownMenuContent({
       }}
       className={cn(
         dropdownPanelBase,
-        "pointer-events-none",
         originClase,
-        "transition-[opacity,transform] ease",
+        "transition",
         visible
-          ? "scale-100 opacity-100 pointer-events-auto duration-[170ms]"
-          : "scale-[0.6] opacity-0 duration-[150ms]",
+          ? "scale-100 opacity-100 duration-200 ease-out"
+          : "scale-95 opacity-0 duration-150 ease-in",
         className,
       )}
       {...props}

@@ -1,29 +1,25 @@
 import { describe, expect, it } from 'vitest'
 import {
-  CICLO_PERIODOS,
   agruparMetodos,
+  agruparMetodosHabilitados,
   construirEjeDias,
   construirRanking,
   calcularTotales,
-  etiquetaPeriodo,
   etiquetaVisible,
   formatearDia,
   formatearMoneda,
   formatearMonedaCompacta,
   formatearRangoLegible,
-  margenEsNegativo,
   pasoEje,
   porcentaje,
-  rangoDesdePreset,
-  siguientePeriodo,
-  totalCredito,
-  type PresetRango,
+  rangoDesdePeriodo,
+  totalTarjetaCuentaCorriente,
   type RangoFechas,
 } from './reportsQuery'
 import type { ProductoRanking, VentaDiaria } from '../../../electron/db/types'
 
-function dia(fecha: string, total: number, costo = total / 2, unidades = 1, ventas = 1): VentaDiaria {
-  return { fecha, ventas, unidades, total, costo }
+function dia(fecha: string, total: number, unidades = 1, ventas = 1, abonos = 0): VentaDiaria {
+  return { fecha, ventas, abonos, unidades, total }
 }
 
 function rango(desde: string | null, hasta: string | null): RangoFechas {
@@ -58,102 +54,37 @@ describe('porcentaje', () => {
   })
 })
 
-describe('rangoDesdePreset', () => {
-  const hoy = new Date(2026, 2, 15, 14, 30) // 15/03/2026, 14:30 local
+describe('rangoDesdePeriodo', () => {
+  const hoy = new Date(2026, 2, 15, 14, 30)
 
-  it('hoy acota al día completo', () => {
-    const { desde, hasta } = rangoDesdePreset('hoy', hoy)
-    expect(desde).toBe(new Date(2026, 2, 15, 0, 0, 0, 0).toISOString())
-    expect(hasta).toBe(new Date(2026, 2, 15, 23, 59, 59, 999).toISOString())
-  })
-
-  it('últimos 7 días incluye hoy, o sea 6 días hacia atrás', () => {
-    const { desde, hasta } = rangoDesdePreset('siete', hoy)
+  it('limita el día seleccionado a sus extremos locales', () => {
+    const { desde, hasta } = rangoDesdePeriodo('day', new Date(2026, 2, 9), hoy)
     expect(desde).toBe(new Date(2026, 2, 9, 0, 0, 0, 0).toISOString())
+    expect(hasta).toBe(new Date(2026, 2, 9, 23, 59, 59, 999).toISOString())
+  })
+
+  it('muestra el mes completo cuando se elige uno anterior', () => {
+    const { desde, hasta } = rangoDesdePeriodo('month', new Date(2026, 1, 1), hoy)
+    expect(desde).toBe(new Date(2026, 1, 1, 0, 0, 0, 0).toISOString())
+    expect(hasta).toBe(new Date(2026, 1, 28, 23, 59, 59, 999).toISOString())
+  })
+
+  it('cierra el mes actual al día de hoy', () => {
+    const { desde, hasta } = rangoDesdePeriodo('month', hoy, hoy)
+    expect(desde).toBe(new Date(2026, 2, 1, 0, 0, 0, 0).toISOString())
     expect(hasta).toBe(new Date(2026, 2, 15, 23, 59, 59, 999).toISOString())
   })
 
-  it('últimos 30 días incluye hoy, o sea 29 días hacia atrás', () => {
-    // 14/02 a 15/03 son 30 días cerrados. Con 30 hacia atrás serían 31.
-    const { desde } = rangoDesdePreset('treinta', hoy)
-    expect(desde).toBe(new Date(2026, 1, 14, 0, 0, 0, 0).toISOString())
-  })
-
-  it('este mes arranca el día 1 y no el 15', () => {
-    const { desde } = rangoDesdePreset('mes_actual', hoy)
-    expect(desde).toBe(new Date(2026, 2, 1, 0, 0, 0, 0).toISOString())
-  })
-
-  it('mes anterior cruza el cambio de año', () => {
-    const enero = new Date(2026, 0, 20, 10)
-    const { desde, hasta } = rangoDesdePreset('mes_anterior', enero)
-    expect(desde).toBe(new Date(2025, 11, 1, 0, 0, 0, 0).toISOString())
+  it('cierra el año elegido al 31 de diciembre', () => {
+    const { desde, hasta } = rangoDesdePeriodo('year', new Date(2025, 6, 1), hoy)
+    expect(desde).toBe(new Date(2025, 0, 1, 0, 0, 0, 0).toISOString())
     expect(hasta).toBe(new Date(2025, 11, 31, 23, 59, 59, 999).toISOString())
   })
 
-  it('todo no pone límites', () => {
-    expect(rangoDesdePreset('todo', hoy)).toEqual({ desde: null, hasta: null })
-  })
-
-  it('devuelve ISO completo con hora, nunca YYYY-MM-DD pelado', () => {
-    // Motivo: la base compara strings contra un fecha_hora en UTC, y '2026-03-01'
-    // es prefijo de '2026-03-01T12:00:00Z', así que el día 1 quedaría excluido.
-    const { desde } = rangoDesdePreset('mes_actual', new Date(2026, 2, 15))
-    expect(desde).not.toBe('2026-03-01')
-    expect(desde).toContain('T')
-  })
-
-  it('este año arranca el 1 de enero y cierra hoy', () => {
-    const { desde, hasta } = rangoDesdePreset('anio_actual', new Date(2026, 2, 15))
+  it('cierra el año actual al día de hoy', () => {
+    const { desde, hasta } = rangoDesdePeriodo('year', hoy, hoy)
     expect(desde).toBe(new Date(2026, 0, 1, 0, 0, 0, 0).toISOString())
     expect(hasta).toBe(new Date(2026, 2, 15, 23, 59, 59, 999).toISOString())
-  })
-
-  it('este año en diciembre no se pasa al año siguiente', () => {
-    const diciembre = new Date(2026, 11, 31, 10)
-    const { desde, hasta } = rangoDesdePreset('anio_actual', diciembre)
-    expect(desde).toBe(new Date(2026, 0, 1, 0, 0, 0, 0).toISOString())
-    expect(hasta).toBe(new Date(2026, 11, 31, 23, 59, 59, 999).toISOString())
-  })
-
-  it('no le cruza el horario: el inicio del día es local', () => {
-    const { desde } = rangoDesdePreset('hoy', new Date(2026, 2, 15, 0, 30))
-    expect(desde).toBe(new Date(2026, 2, 15, 0, 0, 0, 0).toISOString())
-  })
-})
-
-describe('siguientePeriodo', () => {
-  it('recorre día → semana → mes → año', () => {
-    expect(siguientePeriodo('hoy')).toBe('siete')
-    expect(siguientePeriodo('siete')).toBe('mes_actual')
-    expect(siguientePeriodo('mes_actual')).toBe('anio_actual')
-  })
-
-  it('vuelve al primer período después del último', () => {
-    expect(siguientePeriodo('anio_actual')).toBe('hoy')
-  })
-
-  it('si el preset no está en el ciclo arranca en el primero', () => {
-    // Queda en `hoy` en vez de devolver un período indefinido.
-    expect(siguientePeriodo('todo')).toBe('hoy')
-    expect(siguientePeriodo('mes_anterior')).toBe('hoy')
-  })
-
-  it('dar vueltas tantas veces como valores tiene el ciclo vuelve al inicio', () => {
-    let preset: PresetRango = 'mes_actual'
-    for (let i = 0; i < CICLO_PERIODOS.length; i += 1) {
-      preset = siguientePeriodo(preset)
-    }
-    expect(preset).toBe('mes_actual')
-  })
-})
-
-describe('etiquetaPeriodo', () => {
-  it('usa el nombre corto del ciclo', () => {
-    expect(etiquetaPeriodo('hoy')).toBe('Día')
-    expect(etiquetaPeriodo('siete')).toBe('Semana')
-    expect(etiquetaPeriodo('mes_actual')).toBe('Mes')
-    expect(etiquetaPeriodo('anio_actual')).toBe('Año')
   })
 })
 
@@ -193,14 +124,14 @@ describe('formatearRangoLegible', () => {
     ).toBe('09/03')
   })
 
-  it('preset "hoy" muestra un solo día', () => {
+  it('un día seleccionado muestra un solo día', () => {
     const hoy = new Date(2026, 2, 15)
-    expect(formatearRangoLegible(rangoDesdePreset('hoy', hoy))).toBe('15/03')
+    expect(formatearRangoLegible(rangoDesdePeriodo('day', hoy, hoy))).toBe('15/03')
   })
 
-  it('preset "mes actual" muestra el mes completo', () => {
+  it('el mes actual muestra desde su inicio hasta hoy', () => {
     const hoy = new Date(2026, 2, 15)
-    expect(formatearRangoLegible(rangoDesdePreset('mes_actual', hoy))).toBe('01/03 - 15/03')
+    expect(formatearRangoLegible(rangoDesdePeriodo('month', hoy, hoy))).toBe('01/03 - 15/03')
   })
 
   it('sin ninguna punta dice todo el historial', () => {
@@ -226,13 +157,13 @@ describe('construirEjeDias', () => {
       '2026-03-11',
       '2026-03-12',
     ])
-    expect(eje[1]).toMatchObject({ ventas: 0, total: 0, costo: 0, resultado: 0 })
+    expect(eje[1]).toMatchObject({ ventas: 0, unidades: 0, total: 0 })
     expect(eje[3]).toMatchObject({ total: 300 })
   })
 
-  it('deriva el resultado por día', () => {
-    const eje = construirEjeDias([dia('2026-03-09', 100, 60)], rango('2026-03-09T00:00:00.000-03:00', '2026-03-09T23:59:59.999-03:00'), hoy)
-    expect(eje[0].resultado).toBe(40)
+  it('conserva los ingresos netos en el día', () => {
+    const eje = construirEjeDias([dia('2026-03-09', 100)], rango('2026-03-09T00:00:00.000-03:00', '2026-03-09T23:59:59.999-03:00'), hoy)
+    expect(eje[0].total).toBe(100)
   })
 
   it('incluye un día del rango que no aparece en la serie', () => {
@@ -282,7 +213,7 @@ describe('pasoEje y etiquetaVisible', () => {
 })
 
 describe('agruparMetodos', () => {
-  it('junta crédito y cuenta corriente en un solo renglón', () => {
+  it('agrupa tarjeta de crédito y cuenta corriente en un renglón combinado', () => {
     const filas = agruparMetodos([
       { metodo: 'efectivo', monto: 1000 },
       { metodo: 'credito', monto: 300 },
@@ -290,7 +221,7 @@ describe('agruparMetodos', () => {
     ])
     expect(filas).toHaveLength(2)
     expect(filas[0]).toMatchObject({ metodo: 'efectivo', monto: 1000 })
-    expect(filas[1]).toMatchObject({ metodo: 'credito', monto: 500 })
+    expect(filas[1]).toMatchObject({ metodo: 'cuenta_corriente', monto: 500 })
   })
 
   it('ordena de mayor a menor', () => {
@@ -315,30 +246,57 @@ describe('agruparMetodos', () => {
     expect(agruparMetodos([{ metodo: 'efectivo', monto: 0 }])[0].porcentaje).toBe(0)
   })
 
+  it('excluye los medios desactivados antes de calcular la distribución visible', () => {
+    const filas = agruparMetodosHabilitados([
+      { metodo: 'efectivo', monto: 80 },
+      { metodo: 'transferencia', monto: 900 },
+      { metodo: 'qr', monto: 20 },
+      { metodo: 'debito', monto: 500 },
+    ], {
+      tarjetaHabilitada: false,
+      transferenciaHabilitada: false,
+      qrHabilitado: true,
+      cuentaCorrienteHabilitada: true,
+    })
+
+    expect(filas.map((fila) => fila.metodo)).toEqual(['efectivo', 'qr'])
+    expect(filas.map((fila) => fila.porcentaje)).toEqual([80, 20])
+  })
+
+  it('omite todos los porcentajes cuando un medio queda en reintegro neto', () => {
+    const filas = agruparMetodos([
+      { metodo: 'efectivo', monto: -100 },
+      { metodo: 'transferencia', monto: 50 },
+    ])
+
+    expect(filas.find((fila) => fila.metodo === 'efectivo')?.porcentaje).toBeNull()
+    expect(filas.find((fila) => fila.metodo === 'transferencia')?.porcentaje).toBeNull()
+  })
+
   it('omite los medios que no aparecen', () => {
     const filas = agruparMetodos([{ metodo: 'efectivo', monto: 10 }])
     expect(filas.map((f) => f.etiqueta)).toEqual(['Efectivo'])
   })
 })
 
-describe('totalCredito', () => {
-  it('suma lo cobrado por los medios a crédito', () => {
+describe('totalTarjetaCuentaCorriente', () => {
+  it('suma los importes registrados con tarjeta de crédito o cuenta corriente', () => {
     const filas = agruparMetodos([
       { metodo: 'efectivo', monto: 1000 },
       { metodo: 'credito', monto: 400 },
     ])
-    expect(totalCredito(filas)).toBe(400)
+    expect(totalTarjetaCuentaCorriente(filas)).toBe(400)
   })
 
-  it('es cero si no se cobró nada a crédito', () => {
-    expect(totalCredito(agruparMetodos([{ metodo: 'efectivo', monto: 1000 }]))).toBe(0)
+  it('es cero si no hay importes registrados en esos medios', () => {
+    expect(totalTarjetaCuentaCorriente(agruparMetodos([{ metodo: 'efectivo', monto: 1000 }]))).toBe(0)
   })
 })
 
 describe('construirRanking', () => {
   const filas: ProductoRanking[] = [
-    { productoId: 1, nombre: 'Coca', cantidad: 4, monto: 1000, costo: 400, margen: 600 },
-    { productoId: 2, nombre: 'Pan', cantidad: 2, monto: 300, costo: 250, margen: 50 },
+    { productoId: 1, nombre: 'Coca', cantidad: 4, monto: 1000 },
+    { productoId: 2, nombre: 'Pan', cantidad: 2, monto: 300 },
   ]
 
   it('calcula el porcentaje sobre el total vendido', () => {
@@ -347,52 +305,28 @@ describe('construirRanking', () => {
     expect(ranking[1].porcentajeVenta).toBeCloseTo(23.1, 1)
   })
 
-  it('marca el margen negativo', () => {
-    expect(margenEsNegativo(-1)).toBe(true)
-    expect(margenEsNegativo(0)).toBe(false)
-  })
-
   it('no rompe con total vendido cero', () => {
     expect(construirRanking([], 0)).toEqual([])
   })
 })
 
 describe('calcularTotales', () => {
-  it('deriva unidades, ticket promedio y margen porcentual', () => {
+  it('deriva unidades y ticket promedio', () => {
     const totales = calcularTotales({
       totalVentas: 1000,
-      totalCosto: 400,
-      resultado: 600,
       cantVentas: 4,
-      ventasPorDia: [dia('2026-03-09', 600, 200, 3), dia('2026-03-10', 400, 200, 2)],
+      ventasPorDia: [dia('2026-03-09', 600, 3), dia('2026-03-10', 400, 2)],
     })
     expect(totales.unidades).toBe(5)
     expect(totales.ticketPromedio).toBe(250)
-    expect(totales.margenPorcentaje).toBe(60)
-    expect(totales.margenNegativo).toBe(false)
   })
 
-  it('no divide por cero sin ventas', () => {
+  it('no inventa un ticket promedio si no hay ventas', () => {
     const totales = calcularTotales({
       totalVentas: 0,
-      totalCosto: 0,
-      resultado: 0,
       cantVentas: 0,
       ventasPorDia: [],
     })
-    expect(totales.ticketPromedio).toBe(0)
-    expect(Number.isNaN(totales.ticketPromedio)).toBe(false)
-    expect(totales.margenPorcentaje).toBe(0)
-  })
-
-  it('detecta el período que se vendió por debajo del costo', () => {
-    const totales = calcularTotales({
-      totalVentas: 100,
-      totalCosto: 150,
-      resultado: -50,
-      cantVentas: 1,
-      ventasPorDia: [],
-    })
-    expect(totales.margenNegativo).toBe(true)
+    expect(totales.ticketPromedio).toBeNull()
   })
 })

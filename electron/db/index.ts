@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import Database from 'better-sqlite3'
@@ -14,10 +14,6 @@ const app = (require('electron') as { app?: { getPath(name: string): string } })
 let sqlite: Database.Database | null = null
 let database: BetterSQLite3Database<typeof schema> | null = null
 
-export function sha256(text: string): string {
-  return createHash('sha256').update(text).digest('hex')
-}
-
 export function getDb(): BetterSQLite3Database<typeof schema> {
   if (!database) {
     throw new Error('Base de datos no inicializada. Ejecuta initDatabase() primero.')
@@ -31,46 +27,98 @@ export function getDbPath(): string {
   return path.join(app.getPath('userData'), 'panda_stock.db')
 }
 
+export function getSqlite(): Database.Database {
+  if (!sqlite) throw new Error('Base de datos no inicializada.')
+  return sqlite
+}
+
+export function cerrarDatabase(): void {
+  if (sqlite && sqlite.open) sqlite.close()
+  sqlite = null
+  database = null
+}
+
 export function initDatabase(): void {
   if (sqlite) return
 
   const dbPath = getDbPath()
-  sqlite = new Database(dbPath)
-  sqlite.pragma('journal_mode = WAL')
-  sqlite.pragma('foreign_keys = ON')
+  const migrationsCandidates = [
+    path.join(import.meta.dirname, '../electron/db/migrations'),
+    path.join(import.meta.dirname, 'migrations'),
+  ]
+  const migrationsFolder = migrationsCandidates.find((candidate) =>
+    existsSync(path.join(candidate, 'meta/_journal.json')),
+  )
 
-  database = drizzle(sqlite, { schema })
-
-  const migrationsBundled = path.join(import.meta.dirname, '../electron/db/migrations')
-  const migrationsFuente = path.join(import.meta.dirname, 'migrations')
-  const migrationsFolder = existsSync(migrationsBundled) ? migrationsBundled : migrationsFuente
-
-  migrate(database, { migrationsFolder })
-
-  const ahora = new Date().toISOString()
-  const existente = database
-    .select({ id: schema.seguridadReportes.id })
-    .from(schema.seguridadReportes)
-    .where(eq(schema.seguridadReportes.id, 1))
-    .get()
-
-  if (!existente) {
-    database
-      .insert(schema.seguridadReportes)
-      .values({ id: 1, pinHash: sha256('1234'), actualizadoEn: ahora })
-      .run()
+  if (!migrationsFolder) {
+    throw new Error(
+      `No se encontró el historial de migraciones. Se buscaron: ${migrationsCandidates.join(', ')}`,
+    )
   }
 
-  const negocioExistente = database
-    .select({ id: schema.negocio.id })
-    .from(schema.negocio)
-    .where(eq(schema.negocio.id, 1))
-    .get()
+  const connection = new Database(dbPath)
 
-  if (!negocioExistente) {
-    database
-      .insert(schema.negocio)
-      .values({ id: 1, nombre: null, logoPath: null, passwordHash: null, actualizadoEn: ahora })
-      .run()
+  try {
+    connection.pragma('journal_mode = WAL')
+    connection.pragma('foreign_keys = ON')
+
+    const db = drizzle(connection, { schema })
+    migrate(db, { migrationsFolder })
+
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL,
+        actualizado_en TEXT NOT NULL
+      )
+    `)
+
+    const ahora = new Date().toISOString()
+    const seguridadExistente = db
+      .select({ id: schema.seguridad.id })
+      .from(schema.seguridad)
+      .where(eq(schema.seguridad.id, 1))
+      .get()
+
+    if (!seguridadExistente) {
+      db.insert(schema.seguridad).values({ id: 1, actualizadoEn: ahora }).run()
+    }
+
+    const seguridadActual = db
+      .select({ recoveryId: schema.seguridad.recoveryId })
+      .from(schema.seguridad)
+      .where(eq(schema.seguridad.id, 1))
+      .get()
+    if (seguridadActual && !seguridadActual.recoveryId) {
+      db.update(schema.seguridad)
+        .set({ recoveryId: randomUUID() })
+        .where(eq(schema.seguridad.id, 1))
+        .run()
+    }
+
+    const negocioExistente = db
+      .select({ id: schema.negocio.id })
+      .from(schema.negocio)
+      .where(eq(schema.negocio.id, 1))
+      .get()
+
+    if (!negocioExistente) {
+      db.insert(schema.negocio)
+        .values({ id: 1, nombre: null, logoPath: null, creadoEn: null, actualizadoEn: ahora })
+        .run()
+    }
+
+    sqlite = connection
+    database = db
+  } catch (error) {
+    try {
+      connection.close()
+    } catch {
+      // Preservar el error de migración o inicialización.
+    }
+    const detalle = error instanceof Error ? error.message : String(error)
+    throw new Error(`No se pudo inicializar la base de datos "${dbPath}": ${detalle}`, {
+      cause: error,
+    })
   }
 }

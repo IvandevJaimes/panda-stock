@@ -4,7 +4,6 @@ import {
   count,
   desc,
   eq,
-  exists,
   getTableColumns,
   gt,
   gte,
@@ -12,14 +11,16 @@ import {
   like,
   lt,
   lte,
-  not,
   ne,
   or,
   sql,
   inArray,
   type SQL,
 } from 'drizzle-orm'
-import { getDb, sha256 } from './index.ts'
+import { randomUUID } from 'node:crypto'
+import { getDb } from './index.ts'
+import { PROTECCIONES_INICIALES } from './types.ts'
+import { construirResumenPerdidas, diferenciaArqueo } from './reportes-query.ts'
 import {
   cajas,
   categorias,
@@ -37,26 +38,29 @@ import {
   negocio,
   pagos,
   productos,
-  seguridadReportes,
+  seguridad,
   ventas,
 } from './schema.ts'
 import type {
   AbonoInput,
   AjusteStockInput,
+  AnularVentaInput,
   AperturaCajaInput,
   Caja,
   CajaConResponsable,
   CajaSummary,
   Categoria,
   CargoManualInput,
+  ClaveProteccion,
   CierreCajaInput,
+  CambiarProteccionesInput,
   Cliente,
   ClienteConSaldo,
   ClienteInput,
   ConflictoCodigo,
   Empleado,
+  EstadoVenta,
   FiltrosCuentaCorriente,
-  FiltrosDevoluciones,
   FiltrosMovimientos,
   FiltrosProducto,
   FiltrosReportes,
@@ -64,6 +68,7 @@ import type {
   Lote,
   Marca,
   MovimientoCuentaCorriente,
+  MovimientoCuentaCorrienteItem,
   MovimientoStock,
   Negocio,
   NegocioInput,
@@ -72,12 +77,7 @@ import type {
   Producto,
   ProductoConLoteActivo,
   ReportesSummary,
-  ProcesarDevolucionInput,
-  ResultadoDevolucion,
-  DevolucionCompleta,
-  ReintegroDevolucion,
-  VentaDevolucionDetalle,
-  VentaDevolucionResumen,
+  ResultadoAnulacion,
   ResumenCuentasCorrientes,
   ResumenCortes,
   ResumenMovimientos,
@@ -93,66 +93,205 @@ import type {
   MetodoPago,
   MasVendido,
   ProductoRanking,
+  ProteccionesSeguridad,
   CrearMovimientoInput,
 } from './types.ts'
+import { ErrorAutorizacion, hashPin, verificarClaveRecuperacion, verificarHashPin } from './security.ts'
 
-// Contraseña maestra de respaldo permanente. Se compara contra su hash para no
-// tener el secreto en texto plano (SHA-256 de "Panda2026").
-const MAESTRA_PASSWORD_HASH = '5e7d00f3e1ecc560f2d12d8dd015d2e456f0ef4836f9c853ae359b83b9f06cfe'
+function leerSeguridad() {
+  const fila = getDb().select().from(seguridad).where(eq(seguridad.id, 1)).get()
+  if (!fila) throw new Error('No se encontró la configuración de seguridad')
+  return fila
+}
 
-function hashValida(pinHash: string, pin: string): boolean {
-  return sha256(pin) === pinHash || sha256(pin) === MAESTRA_PASSWORD_HASH
+function parsearProtecciones(texto: string): ProteccionesSeguridad {
+  try {
+    const valor: unknown = JSON.parse(texto)
+    if (typeof valor !== 'object' || valor === null) return { ...PROTECCIONES_INICIALES }
+    return Object.fromEntries(
+      Object.keys(PROTECCIONES_INICIALES).map((clave) => [
+        clave,
+        (valor as Record<string, unknown>)[clave] === true,
+      ]),
+    ) as ProteccionesSeguridad
+  } catch {
+    return { ...PROTECCIONES_INICIALES }
+  }
+}
+
+function normalizarProtecciones(valor: ProteccionesSeguridad): ProteccionesSeguridad {
+  return Object.fromEntries(
+    Object.keys(PROTECCIONES_INICIALES).map((clave) => [clave, valor[clave as ClaveProteccion] === true]),
+  ) as ProteccionesSeguridad
+}
+
+export function getProtecciones(seed: ProteccionesSeguridad): ProteccionesSeguridad {
+  const db = getDb()
+  const fila = leerSeguridad()
+  if (!fila.protectionsInitialized) {
+    const protecciones = normalizarProtecciones(seed)
+    db.update(seguridad)
+      .set({ protectionsInitialized: true, proteccionesJson: JSON.stringify(protecciones) })
+      .where(eq(seguridad.id, 1))
+      .run()
+    return protecciones
+  }
+  return parsearProtecciones(fila.proteccionesJson)
+}
+
+export function requiereProteccion(proteccion: ClaveProteccion): boolean {
+  const fila = leerSeguridad()
+  return fila.passwordConfigured && parsearProtecciones(fila.proteccionesJson)[proteccion]
+}
+
+export function setProtecciones(input: CambiarProteccionesInput): ProteccionesSeguridad {
+  if (tieneContrasena()) {
+    if (typeof input.pin !== 'string' || !input.pin.trim()) throw new ErrorAutorizacion('AUTHORIZATION_REQUIRED', 'Ingresá la contraseña para cambiar las protecciones')
+    if (!verifyPin(input.pin)) throw new ErrorAutorizacion('INVALID_PIN', 'La contraseña es incorrecta')
+  }
+  const protecciones = normalizarProtecciones(input.protecciones)
+  getDb().update(seguridad)
+    .set({ protectionsInitialized: true, proteccionesJson: JSON.stringify(protecciones), actualizadoEn: new Date().toISOString() })
+    .where(eq(seguridad.id, 1))
+    .run()
+  return protecciones
+}
+
+const MAX_INTENTOS = 5
+const DURACION_BLOQUEO_INICIAL_MS = 30_000
+const DURACION_BLOQUEO_MAXIMA_MS = 15 * 60_000
+
+function registrarIntentoFallido(fallidos: number, nivelBloqueo: number): void {
+  const db = getDb()
+  const nuevosFallidos = fallidos + 1
+  if (nuevosFallidos < MAX_INTENTOS) {
+    db.update(seguridad).set({ failedAttempts: nuevosFallidos }).where(eq(seguridad.id, 1)).run()
+    return
+  }
+
+  const nuevoNivel = nivelBloqueo + 1
+  const duracion = Math.min(DURACION_BLOQUEO_INICIAL_MS * 2 ** (nuevoNivel - 1), DURACION_BLOQUEO_MAXIMA_MS)
+  db.update(seguridad)
+    .set({ failedAttempts: 0, lockoutLevel: nuevoNivel, lockedUntil: Date.now() + duracion })
+    .where(eq(seguridad.id, 1))
+    .run()
 }
 
 export function verifyPin(pin: string): boolean {
-  const db = getDb()
-  const fila = db
-    .select({ pinHash: seguridadReportes.pinHash })
-    .from(seguridadReportes)
-    .where(eq(seguridadReportes.id, 1))
-    .get()
+  const fila = leerSeguridad()
+  if (!fila.passwordConfigured || !fila.pinHash) return false
 
-  if (!fila) return false
-  return hashValida(fila.pinHash, pin)
-}
+  const ahora = Date.now()
+  if (fila.lockedUntil !== null && fila.lockedUntil > ahora) {
+    throw new ErrorAutorizacion('PIN_LOCKED', 'Demasiados intentos. Esperá antes de volver a intentar.', fila.lockedUntil)
+  }
 
-export function changePin(pinActual: string, pinNuevo: string): boolean {
-  const db = getDb()
-  if (!verifyPin(pinActual)) return false
+  const pinNormalizado = typeof pin === 'string' && pin.length <= 256 ? pin.trim() : ''
+  const resultado = pinNormalizado ? verificarHashPin(pinNormalizado, fila.pinHash) : { valido: false, necesitaMigracion: false }
+  if (!resultado.valido) {
+    registrarIntentoFallido(fila.failedAttempts, fila.lockoutLevel)
+    return false
+  }
 
-  db.update(seguridadReportes)
-    .set({ pinHash: sha256(pinNuevo), actualizadoEn: new Date().toISOString() })
-    .where(eq(seguridadReportes.id, 1))
-    .run()
-
+  getDb().update(seguridad).set({
+    ...(resultado.necesitaMigracion ? { pinHash: hashPin(pinNormalizado) } : {}),
+    failedAttempts: 0,
+    lockoutLevel: 0,
+    lockedUntil: null,
+  }).where(eq(seguridad.id, 1)).run()
   return true
 }
 
-// Contraseña con la que arranca la base nueva: sirve como centinela de "todavía
-// no se creó ninguna". No se la puede usar como respaldo: `hashValida` solo
-// acepta la guardada o la maestra.
-const PIN_INICIAL_HASH = sha256('1234')
-
 export function tieneContrasena(): boolean {
-  const fila = getDb()
-    .select({ pinHash: seguridadReportes.pinHash })
-    .from(seguridadReportes)
-    .where(eq(seguridadReportes.id, 1))
-    .get()
+  return leerSeguridad().passwordConfigured
+}
 
-  return fila !== undefined && fila.pinHash !== PIN_INICIAL_HASH
+export function configuracionInicialMostrada(): boolean {
+  return leerSeguridad().configuracionInicialMostrada
+}
+
+export function marcarConfiguracionInicialMostrada(): void {
+  getDb().update(seguridad)
+    .set({ configuracionInicialMostrada: true })
+    .where(eq(seguridad.id, 1))
+    .run()
+}
+
+export function getRecoveryId(): string {
+  return leerSeguridad().recoveryId
+}
+
+export function resetearContrasenaConClave(codigo: string, pinNuevo: string): boolean {
+  const fila = leerSeguridad()
+  const pinNormalizado = typeof pinNuevo === 'string' ? pinNuevo.trim() : ''
+  if (
+    !fila.passwordConfigured ||
+    typeof codigo !== 'string' ||
+    !pinNormalizado ||
+    pinNormalizado.length > 256 ||
+    !verificarClaveRecuperacion(codigo.trim(), fila.recoveryId)
+  ) return false
+
+  getDb().update(seguridad).set({
+    pinHash: hashPin(pinNormalizado),
+    recoveryId: randomUUID(),
+    failedAttempts: 0,
+    lockoutLevel: 0,
+    lockedUntil: null,
+    actualizadoEn: new Date().toISOString(),
+  }).where(eq(seguridad.id, 1)).run()
+  return true
 }
 
 export function createContrasena(pinNuevo: string): boolean {
-  const db = getDb()
-  if (tieneContrasena()) return false
+  const pinNormalizado = typeof pinNuevo === 'string' ? pinNuevo.trim() : ''
+  if (!pinNormalizado || pinNormalizado.length > 256 || tieneContrasena()) return false
 
-  db.update(seguridadReportes)
-    .set({ pinHash: sha256(pinNuevo), actualizadoEn: new Date().toISOString() })
-    .where(eq(seguridadReportes.id, 1))
-    .run()
-
+  getDb().update(seguridad).set({
+    pinHash: hashPin(pinNormalizado),
+    passwordConfigured: true,
+    failedAttempts: 0,
+    lockoutLevel: 0,
+    lockedUntil: null,
+    actualizadoEn: new Date().toISOString(),
+  }).where(eq(seguridad.id, 1)).run()
   return true
+}
+
+export function changePin(pinActual: string, pinNuevo: string): boolean {
+  const pinNuevoNormalizado = typeof pinNuevo === 'string' ? pinNuevo.trim() : ''
+  if (!pinNuevoNormalizado || pinNuevoNormalizado.length > 256 || !tieneContrasena()) return false
+  if (!verifyPin(pinActual)) return false
+
+  getDb().update(seguridad).set({
+    pinHash: hashPin(pinNuevoNormalizado),
+    failedAttempts: 0,
+    lockoutLevel: 0,
+    lockedUntil: null,
+    actualizadoEn: new Date().toISOString(),
+  }).where(eq(seguridad.id, 1)).run()
+  return true
+}
+
+export function removeContrasena(pinActual: string): boolean {
+  if (!tieneContrasena() || !verifyPin(pinActual)) return false
+
+  getDb().update(seguridad).set({
+    pinHash: null,
+    passwordConfigured: false,
+    failedAttempts: 0,
+    lockoutLevel: 0,
+    lockedUntil: null,
+    actualizadoEn: new Date().toISOString(),
+  }).where(eq(seguridad.id, 1)).run()
+  return true
+}
+
+export function autorizarProteccion(proteccion: ClaveProteccion, pin?: string): void {
+  const fila = leerSeguridad()
+  if (!fila.passwordConfigured || !parsearProtecciones(fila.proteccionesJson)[proteccion]) return
+  if (typeof pin !== 'string' || !pin.trim()) throw new ErrorAutorizacion('AUTHORIZATION_REQUIRED', 'Ingresá la contraseña para autorizar esta acción')
+  if (!verifyPin(pin)) throw new ErrorAutorizacion('INVALID_PIN', 'La contraseña es incorrecta')
 }
 
 export function getNegocio(): Negocio | null {
@@ -161,6 +300,7 @@ export function getNegocio(): Negocio | null {
       id: negocio.id,
       nombre: negocio.nombre,
       logoPath: negocio.logoPath,
+      creadoEn: negocio.creadoEn,
       actualizadoEn: negocio.actualizadoEn,
     })
     .from(negocio)
@@ -172,29 +312,30 @@ export function getNegocio(): Negocio | null {
 
 export function updateNegocio(data: NegocioInput): Negocio {
   const db = getDb()
-  const set: Record<string, unknown> = { actualizadoEn: new Date().toISOString() }
+  const ahora = new Date().toISOString()
+  const set: Record<string, unknown> = { actualizadoEn: ahora }
 
   if (data.nombre !== undefined) set.nombre = (data.nombre as string | null | undefined)?.trim() ?? null
   if (data.logoPath !== undefined) set.logoPath = (data.logoPath as string | null | undefined) ?? null
-  if (data.password !== undefined && data.password) set.passwordHash = sha256(data.password)
 
-  const existe = db
-    .select({ id: negocio.id })
+  const existente = db
+    .select({ id: negocio.id, creadoEn: negocio.creadoEn })
     .from(negocio)
     .where(eq(negocio.id, 1))
     .get()
 
-  if (!existe) {
+  if (!existente) {
     db.insert(negocio)
       .values({
         id: 1,
         nombre: (data.nombre as string | null | undefined)?.trim() ?? null,
         logoPath: (data.logoPath as string | null | undefined) ?? null,
-        passwordHash: data.password ? sha256(data.password) : null,
-        actualizadoEn: new Date().toISOString(),
+        creadoEn: ahora,
+        actualizadoEn: ahora,
       })
       .run()
   } else {
+    if (!existente.creadoEn) set.creadoEn = ahora
     db.update(negocio).set(set).where(eq(negocio.id, 1)).run()
   }
 
@@ -203,6 +344,7 @@ export function updateNegocio(data: NegocioInput): Negocio {
       id: negocio.id,
       nombre: negocio.nombre,
       logoPath: negocio.logoPath,
+      creadoEn: negocio.creadoEn,
       actualizadoEn: negocio.actualizadoEn,
     })
     .from(negocio)
@@ -263,7 +405,8 @@ export function updateCategoria(id: number, nombre: string): void {
     .run()
 }
 
-export function deleteCategoria(id: number): void {
+export function deleteCategoria(id: number, pin?: string): void {
+  autorizarProteccion('eliminarCategorias', pin)
   const productosAsociados = getDb()
     .select({ count: count() })
     .from(productos)
@@ -352,7 +495,8 @@ export function updateMarca(id: number, nombre: string): void {
     .run()
 }
 
-export function deleteMarca(id: number): void {
+export function deleteMarca(id: number, pin?: string): void {
+  autorizarProteccion('eliminarMarcas', pin)
   getDb()
     .update(marcas)
     .set({ activo: false })
@@ -653,7 +797,8 @@ export function toggleProducto(id: number, activo: boolean): Producto {
     .get()
 }
 
-export function deleteProducto(id: number): void {
+export function deleteProducto(id: number, pin?: string): void {
+  autorizarProteccion('eliminarProductos', pin)
   getDb().transaction((tx) => {
     const lotesDelProducto = tx
       .select()
@@ -772,6 +917,47 @@ export function getLotesPorVencer(diasLimite: number): Lote[] {
     .all()
 }
 
+
+export function getUltimosResponsables(limite: number = 5): string[] {
+  const db = getDb()
+  const rows = db
+    .select({ nombre: empleados.nombre })
+    .from(cajas)
+    .innerJoin(empleados, eq(cajas.empleadoId, empleados.id))
+    .orderBy(desc(cajas.fechaApertura))
+    .limit(20)
+    .all()
+
+  // Filtramos duplicados manteniendo el orden del más reciente al más antiguo
+  const unicos = Array.from(new Set(rows.map((r) => r.nombre)))
+  return unicos.slice(0, limite)
+}
+
+export function getUltimaCaja(): (CajaConResponsable & { montoInicial: number }) | null {
+  const db = getDb()
+  const ultima = db
+    .select({
+      id: cajas.id,
+      empleadoId: cajas.empleadoId,
+      empleadoNombre: empleados.nombre,
+      montoInicial: cajas.montoInicial,
+      montoEsperado: cajas.montoEsperado,
+      montoReal: cajas.montoReal,
+      diferencia: cajas.diferencia,
+      estado: cajas.estado,
+      fechaApertura: cajas.fechaApertura,
+      fechaCierre: cajas.fechaCierre,
+      observaciones: cajas.observaciones,
+    })
+    .from(cajas)
+    .innerJoin(empleados, eq(empleados.id, cajas.empleadoId))
+    .orderBy(desc(cajas.fechaApertura), desc(cajas.id))
+    .limit(1)
+    .get()
+
+  return ultima ?? null
+}
+
 export function getActiveCaja(): CajaConResponsable | null {
   return getDb()
     .select({
@@ -878,7 +1064,6 @@ function montoEsperadoDeCaja(
     .where(
       and(
         eq(ventas.cajaId, cajaId),
-        eq(ventas.estado, 'completada'),
         eq(pagos.metodo, 'efectivo'),
       ),
     )
@@ -914,6 +1099,14 @@ function montoEsperadoDeCaja(
 
 export function getCajaSummary(cajaId: number): CajaSummary {
   const db = getDb()
+  const ventaIds = db
+    .select({ id: ventas.id })
+    .from(ventas)
+    .where(eq(ventas.cajaId, cajaId))
+    .all()
+    .map((venta) => venta.id)
+  sincronizarEstadosCuentaCorriente(db, ventaIds)
+
   const resumenVentas = db
     .select({
       totalVentas: sql<number>`coalesce(sum(${ventas.total}), 0)`,
@@ -936,7 +1129,7 @@ export function getCajaSummary(cajaId: number): CajaSummary {
     })
     .from(pagos)
     .innerJoin(ventas, eq(pagos.ventaId, ventas.id))
-    .where(and(eq(ventas.cajaId, cajaId), eq(ventas.estado, 'completada')))
+    .where(eq(ventas.cajaId, cajaId))
     .groupBy(pagos.metodo)
     .all()
 
@@ -964,12 +1157,14 @@ export function getCajaSummary(cajaId: number): CajaSummary {
   let totalEfectivo = 0
   let totalEgresosEfectivo = 0
   let totalTransferencia = 0
+  let totalQr = 0
   let totalTarjeta = 0
   let totalCuentaCorriente = 0
 
   for (const fila of filasMetodo) {
     if (fila.metodo === 'efectivo') totalEfectivo += fila.monto
     else if (fila.metodo === 'transferencia') totalTransferencia += fila.monto
+    else if (fila.metodo === 'qr') totalQr += fila.monto
     else if (fila.metodo === 'debito' || fila.metodo === 'credito') totalTarjeta += fila.monto
     else if (fila.metodo === 'cuenta_corriente') totalCuentaCorriente += fila.monto
   }
@@ -982,6 +1177,7 @@ export function getCajaSummary(cajaId: number): CajaSummary {
   for (const fila of abonosMetodo) {
     if (fila.metodo === 'efectivo') totalEfectivo += fila.monto
     else if (fila.metodo === 'transferencia') totalTransferencia += fila.monto
+    else if (fila.metodo === 'qr') totalQr += fila.monto
     else if (fila.metodo === 'debito' || fila.metodo === 'credito') totalTarjeta += fila.monto
   }
 
@@ -990,6 +1186,7 @@ export function getCajaSummary(cajaId: number): CajaSummary {
       totalEgresosEfectivo += fila.monto
       totalEfectivo -= fila.monto
     } else if (fila.metodo === 'transferencia') totalTransferencia -= fila.monto
+    else if (fila.metodo === 'qr') totalQr -= fila.monto
     else if (fila.metodo === 'debito' || fila.metodo === 'credito') totalTarjeta -= fila.monto
   }
 
@@ -999,6 +1196,7 @@ export function getCajaSummary(cajaId: number): CajaSummary {
     totalEfectivo,
     totalEgresosEfectivo,
     totalTransferencia,
+    totalQr,
     totalTarjeta,
     totalCuentaCorriente,
     montoEsperado: montoEsperadoDeCaja(db, cajaId, filaCaja?.montoInicial ?? 0),
@@ -1045,7 +1243,9 @@ export function processSale(venta: VentaCompletaInput): VentaResult {
         descuento: venta.descuento,
         impuesto: venta.impuesto,
         total: venta.total,
-        estado: 'completada',
+        estado: venta.pagos.some((pago) => pago.metodo === 'cuenta_corriente' && pago.monto > 0)
+          ? 'pendiente'
+          : 'completada',
         fechaHora: ahora,
       })
       .returning({ id: ventas.id })
@@ -1140,17 +1340,17 @@ export function processSale(venta: VentaCompletaInput): VentaResult {
     }
 
     /*
-      Cobrar "en cuenta corriente" es dejar fiado: el pago existe en `pagos` para
+      Registrar un importe en cuenta corriente crea un cargo asociado al cliente. El pago existe en `pagos` para
       que la venta cierre, y en el libro mayor queda como cargo del cliente. Van
       en la misma transacción a propósito: si el cargo fallara y la venta quedara
       guardada, el mostrador habría vendido sin que nadie deba nada.
     */
-    const fiado = venta.pagos.filter((pago) => pago.metodo === 'cuenta_corriente')
+    const pagosCuentaCorriente = venta.pagos.filter((pago) => pago.metodo === 'cuenta_corriente')
 
-    if (fiado.length > 0) {
+    if (pagosCuentaCorriente.length > 0) {
       if (venta.clienteId == null) {
         throw new Error(
-          'La venta tiene un pago en cuenta corriente pero no se indicó a qué cliente se le fía',
+          'La venta tiene un pago en cuenta corriente pero no se indicó el cliente asociado',
         )
       }
 
@@ -1160,12 +1360,12 @@ export function processSale(venta: VentaCompletaInput): VentaResult {
         .where(eq(clientes.id, venta.clienteId))
         .get()
 
-      if (!cliente) throw new Error('El cliente al que se le fía no existe')
+      if (!cliente) throw new Error('El cliente asociado a la cuenta corriente no existe')
       if (!cliente.activo) {
-        throw new Error(`El cliente ${cliente.nombre} está archivado y no puede recibir deuda`)
+        throw new Error(`El cliente ${cliente.nombre} está archivado y no puede registrar nuevos saldos pendientes`)
       }
 
-      for (const pago of fiado) {
+      for (const pago of pagosCuentaCorriente) {
         tx.insert(cuentasCorrientes)
           .values({
             clienteId: venta.clienteId,
@@ -1187,6 +1387,62 @@ export function processSale(venta: VentaCompletaInput): VentaResult {
   return { success: true, ventaId }
 }
 
+function sincronizarEstadosCuentaCorriente(
+  db: Pick<ReturnType<typeof getDb>, 'select' | 'update'>,
+  ventaIds: number[],
+): Map<number, EstadoVenta> {
+  if (ventaIds.length === 0) return new Map()
+
+  const estadosActuales = new Map(
+    db.select({ id: ventas.id, estado: ventas.estado })
+      .from(ventas)
+      .where(inArray(ventas.id, ventaIds))
+      .all()
+      .map((fila) => [fila.id, fila.estado]),
+  )
+  const cargos = db
+    .select({ clienteId: cuentasCorrientes.clienteId, ventaId: cuentasCorrientes.ventaId })
+    .from(cuentasCorrientes)
+    .where(and(
+      inArray(cuentasCorrientes.ventaId, ventaIds),
+      eq(cuentasCorrientes.tipo, 'cargo'),
+    ))
+    .all()
+  const ventasPorCliente = new Map<number, Set<number>>()
+
+  for (const cargo of cargos) {
+    if (cargo.ventaId === null) continue
+    const ids = ventasPorCliente.get(cargo.clienteId) ?? new Set<number>()
+    ids.add(cargo.ventaId)
+    ventasPorCliente.set(cargo.clienteId, ids)
+  }
+
+  const estadosActualizados = new Map<number, EstadoVenta>()
+  for (const [clienteId, ids] of ventasPorCliente) {
+    const deudaPorVenta = aplicacionesFifoCuentaCorriente(db, clienteId).deudaPorVenta
+    for (const ventaId of ids) {
+      const estadoActual = estadosActuales.get(ventaId)
+      if (!estadoActual) continue
+      if (estadoActual === 'anulada') {
+        estadosActualizados.set(ventaId, estadoActual)
+        continue
+      }
+
+      const saldoPendiente = deudaPorVenta.get(ventaId) ?? 0
+      const estado = saldoPendiente > 0.001 ? 'pendiente' : 'completada'
+      if (estado !== estadoActual) {
+        db.update(ventas).set({ estado }).where(and(
+          eq(ventas.id, ventaId),
+          ne(ventas.estado, 'anulada'),
+        )).run()
+      }
+      estadosActualizados.set(ventaId, estado)
+    }
+  }
+
+  return estadosActualizados
+}
+
 export function getVentas(filtros?: FiltrosVentas): Venta[] {
   const db = getDb()
   const condiciones: ReturnType<typeof and>[] = []
@@ -1201,7 +1457,9 @@ export function getVentas(filtros?: FiltrosVentas): Venta[] {
     : db.select().from(ventas)
 
   const ordenadas = consulta.orderBy(desc(ventas.fechaHora))
-  return (filtros?.limit != null ? ordenadas.limit(filtros.limit) : ordenadas).all()
+  const filas = (filtros?.limit != null ? ordenadas.limit(filtros.limit) : ordenadas).all()
+  const estados = sincronizarEstadosCuentaCorriente(db, filas.map((venta) => venta.id))
+  return filas.map((venta) => ({ ...venta, estado: estados.get(venta.id) ?? venta.estado }))
 }
 
 /**
@@ -1231,6 +1489,7 @@ export function getVentasRecientes(limite: number): VentaHistorial[] {
   if (filas.length === 0) return []
 
   const ids = filas.map((fila) => fila.id)
+  const estados = sincronizarEstadosCuentaCorriente(db, ids)
 
   // `leftJoin` y no `innerJoin`: `detalle_ventas.producto_id` es nullable (un ítem
   // de combo no apunta a un producto), y con `innerJoin` esa fila desaparecería
@@ -1269,25 +1528,45 @@ export function getVentasRecientes(limite: number): VentaHistorial[] {
     }
   }
 
+  const clientePorVenta = new Map<number, string>()
+  for (const fila of db
+    .select({ ventaId: cuentasCorrientes.ventaId, nombre: clientes.nombre })
+    .from(cuentasCorrientes)
+    .innerJoin(clientes, eq(cuentasCorrientes.clienteId, clientes.id))
+    .where(and(
+      inArray(cuentasCorrientes.ventaId, ids),
+      eq(cuentasCorrientes.tipo, 'cargo'),
+    ))
+    .all()) {
+    if (fila.ventaId !== null) clientePorVenta.set(fila.ventaId, fila.nombre)
+  }
+
   return filas.map((fila) => ({
     ...fila,
+    estado: estados.get(fila.id) ?? fila.estado,
     unidades: (itemsPorVenta.get(fila.id) ?? []).reduce(
       (total, item) => total + item.cantidad,
       0,
     ),
     metodos: metodosPorVenta.get(fila.id) ?? [],
+    clienteNombre: clientePorVenta.get(fila.id) ?? null,
     items: itemsPorVenta.get(fila.id) ?? [],
   }))
 }
 
 export function getVentaDetalle(idVenta: number): VentaDetalle | null {
   const db = getDb()
+  sincronizarEstadosCuentaCorriente(db, [idVenta])
   const filaVenta = db.select().from(ventas).where(eq(ventas.id, idVenta)).get()
   if (!filaVenta) return null
 
   const items = db
-    .select()
+    .select({
+      ...getTableColumns(detalleVentas),
+      imgPath: productos.imgPath,
+    })
     .from(detalleVentas)
+    .leftJoin(productos, eq(detalleVentas.productoId, productos.id))
     .where(eq(detalleVentas.ventaId, idVenta))
     .orderBy(asc(detalleVentas.id))
     .all()
@@ -1299,338 +1578,186 @@ export function getVentaDetalle(idVenta: number): VentaDetalle | null {
     .orderBy(asc(pagos.id))
     .all()
 
-  return { venta: filaVenta, items, pagos: filasPagos }
-}
-
-export function getVentasDevolucion(
-  filtros?: FiltrosDevoluciones,
-): { items: VentaDevolucionResumen[]; total: number } {
-  const db = getDb()
-  const condiciones: ReturnType<typeof and>[] = [eq(ventas.estado, 'completada')]
-  condiciones.push(
-    not(
-      exists(
-        db
-          .select({ id: devoluciones.id })
-          .from(devoluciones)
-          .where(eq(devoluciones.ventaId, ventas.id)),
-      ),
-    ),
-  )
-  const buscar = filtros?.buscar?.trim()
-
-  if (filtros?.desde) condiciones.push(gte(ventas.fechaHora, filtros.desde))
-  if (filtros?.hasta) condiciones.push(lte(ventas.fechaHora, filtros.hasta))
-
-  if (buscar) {
-    const patron = `%${buscar}%`
-    const patronMetodo = `%${buscar.toLowerCase().replace(/\s+/g, '_')}%`
-    const buscaTarjeta = buscar.toLowerCase().includes('tarjeta')
-    condiciones.push(
-      or(
-        sql`cast(${ventas.id} as text) like ${patron}`,
-        exists(
-          db
-            .select({ id: detalleVentas.id })
-            .from(detalleVentas)
-            .where(and(eq(detalleVentas.ventaId, ventas.id), like(detalleVentas.descripcionItem, patron))),
-        ),
-        exists(
-          db
-            .select({ id: pagos.id })
-            .from(pagos)
-            .where(
-              and(
-                eq(pagos.ventaId, ventas.id),
-                or(
-                  like(pagos.metodo, patron),
-                  like(pagos.metodo, patronMetodo),
-                  buscaTarjeta ? inArray(pagos.metodo, ['debito', 'credito']) : undefined,
-                ),
-              ),
-            ),
-        ),
-        exists(
-          db
-            .select({ id: cuentasCorrientes.id })
-            .from(cuentasCorrientes)
-            .innerJoin(clientes, eq(cuentasCorrientes.clienteId, clientes.id))
-            .where(
-              and(
-                eq(cuentasCorrientes.ventaId, ventas.id),
-                eq(cuentasCorrientes.tipo, 'cargo'),
-                like(clientes.nombre, patron),
-              ),
-            ),
-        ),
-      )!,
-    )
-  }
-
-  const where = and(...condiciones)
-  const total = db.select({ total: count() }).from(ventas).where(where).get()?.total ?? 0
-  const limit = Math.min(100, Math.max(1, filtros?.limit ?? 20))
-  const offset = Math.max(0, filtros?.offset ?? 0)
-  const filas = db
-    .select()
-    .from(ventas)
-    .where(where)
-    .orderBy(desc(ventas.fechaHora), desc(ventas.id))
-    .limit(limit)
-    .offset(offset)
-    .all()
-
-  if (filas.length === 0) return { items: [], total }
-
-  const ids = filas.map((fila) => fila.id)
-  const unidadesVendidas = new Map<number, number>()
-  for (const fila of db
-    .select({
-      ventaId: detalleVentas.ventaId,
-      unidades: sql<number>`coalesce(sum(${detalleVentas.cantidad}), 0)`,
-    })
-    .from(detalleVentas)
-    .where(inArray(detalleVentas.ventaId, ids))
-    .groupBy(detalleVentas.ventaId)
-    .all()) {
-    unidadesVendidas.set(fila.ventaId, fila.unidades)
-  }
-
-  const metodosPorVenta = new Map<number, MetodoPago[]>()
-  for (const pago of db
-    .select({ ventaId: pagos.ventaId, metodo: pagos.metodo })
-    .from(pagos)
-    .where(inArray(pagos.ventaId, ids))
-    .all()) {
-    const actuales = metodosPorVenta.get(pago.ventaId) ?? []
-    if (!actuales.includes(pago.metodo)) metodosPorVenta.set(pago.ventaId, [...actuales, pago.metodo])
-  }
-
-  const clientePorVenta = new Map<number, string>()
-  for (const fila of db
-    .select({ ventaId: cuentasCorrientes.ventaId, nombre: clientes.nombre })
+  const cliente = db
+    .select({ id: clientes.id, nombre: clientes.nombre, notas: clientes.notas })
     .from(cuentasCorrientes)
     .innerJoin(clientes, eq(cuentasCorrientes.clienteId, clientes.id))
+    .where(and(
+      eq(cuentasCorrientes.ventaId, idVenta),
+      eq(cuentasCorrientes.tipo, 'cargo'),
+    ))
+    .orderBy(asc(cuentasCorrientes.id))
+    .get()
+
+  const totalCuentaCorriente = filasPagos
+    .filter((pago) => pago.metodo === 'cuenta_corriente')
+    .reduce((total, pago) => total + pago.monto, 0)
+  const aplicaciones = cliente
+    ? aplicacionesFifoCuentaCorriente(db, cliente.id)
+    : null
+  const abonosCuentaCorriente = aplicaciones?.abonosPorVenta.get(idVenta)
+    ?.reduce((total, abono) => total + abono.monto, 0) ?? 0
+  const saldoCuentaCorriente = aplicaciones?.deudaPorVenta.get(idVenta) ?? 0
+  const empleado = db
+    .select({ nombre: empleados.nombre })
+    .from(empleados)
+    .where(eq(empleados.id, filaVenta.empleadoId))
+    .get()
+
+  return {
+    venta: filaVenta,
+    items,
+    pagos: filasPagos,
+    clienteNombre: cliente?.nombre ?? null,
+    clienteNotas: cliente?.notas ?? null,
+    empleadoNombre: empleado?.nombre ?? null,
+    totalCuentaCorriente,
+    abonosCuentaCorriente,
+    saldoCuentaCorriente,
+  }
+}
+
+export function anularVenta(input: AnularVentaInput): ResultadoAnulacion {
+  autorizarProteccion('anularVentas', input.pin)
+  if (!Number.isSafeInteger(input.ventaId) || input.ventaId < 1) throw new Error('Ticket inválido')
+
+  const db = getDb()
+  const ahora = new Date().toISOString()
+  const motivoLimpio = input.motivo.trim() || 'Anulación de venta'
+
+  return db.transaction((tx) => {
+    const resultado = anularVentaEnTransaccion(tx, {
+      ventaId: input.ventaId,
+      motivo: motivoLimpio,
+    }, ahora)
+    return {
+      ...resultado,
+      motivo: motivoLimpio,
+    }
+  })
+}
+
+function reintegrarStockAnulacion(
+  tx: Pick<ReturnType<typeof getDb>, 'select' | 'insert' | 'update'>,
+  input: {
+    ventaId: number
+    productoId: number
+    cantidad: number
+    costoUnitario: number
+    motivo: string
+    ahora: string
+  },
+): void {
+  const producto = tx
+    .select({ stockActual: productos.stockActual })
+    .from(productos)
+    .where(eq(productos.id, input.productoId))
+    .get()
+  if (!producto) throw new Error('No se puede reintegrar stock porque el producto ya no existe')
+
+  const ventasLotes = tx
+    .select({ loteId: movimientosStock.loteId, cantidad: movimientosStock.cantidad })
+    .from(movimientosStock)
     .where(
       and(
-        inArray(cuentasCorrientes.ventaId, ids),
-        eq(cuentasCorrientes.tipo, 'cargo'),
+        eq(movimientosStock.ventaId, input.ventaId),
+        eq(movimientosStock.productoId, input.productoId),
+        eq(movimientosStock.tipo, 'venta'),
       ),
     )
+    .orderBy(asc(movimientosStock.id))
+    .all()
+
+  const devueltasPorLote = new Map<number | null, number>()
+  for (const movimiento of tx
+    .select({ loteId: movimientosStock.loteId, cantidad: sql<number>`coalesce(sum(${movimientosStock.cantidad}), 0)` })
+    .from(movimientosStock)
+    .where(
+      and(
+        eq(movimientosStock.ventaId, input.ventaId),
+        eq(movimientosStock.productoId, input.productoId),
+        eq(movimientosStock.tipo, 'devolucion'),
+      ),
+    )
+    .groupBy(movimientosStock.loteId)
     .all()) {
-    if (fila.ventaId !== null) clientePorVenta.set(fila.ventaId, fila.nombre)
+    devueltasPorLote.set(movimiento.loteId, movimiento.cantidad)
   }
 
-  return {
-    total,
-    items: filas.map((venta) => ({
-        venta,
-        clienteNombre: clientePorVenta.get(venta.id) ?? null,
-        metodos: metodosPorVenta.get(venta.id) ?? [],
-        unidades: unidadesVendidas.get(venta.id) ?? 0,
-      })),
-  }
-}
-
-export function getVentaDevolucionDetalle(idVenta: number): VentaDevolucionDetalle | null {
-  const db = getDb()
-  const venta = db.select().from(ventas).where(eq(ventas.id, idVenta)).get()
-  if (!venta || venta.estado !== 'completada') return null
-  const devolucionExistente = db
-    .select({ id: devoluciones.id })
-    .from(devoluciones)
-    .where(eq(devoluciones.ventaId, idVenta))
-    .get()
-  if (devolucionExistente) return null
-
-  const items = db
-    .select()
-    .from(detalleVentas)
-    .where(eq(detalleVentas.ventaId, idVenta))
-    .orderBy(asc(detalleVentas.id))
-    .all()
-  const pagosVenta = db
-    .select()
-    .from(pagos)
-    .where(eq(pagos.ventaId, idVenta))
-    .orderBy(asc(pagos.id))
-    .all()
-  const clienteNombre = db
-    .select({ nombre: clientes.nombre })
-    .from(cuentasCorrientes)
-    .innerJoin(clientes, eq(cuentasCorrientes.clienteId, clientes.id))
-    .where(and(eq(cuentasCorrientes.ventaId, idVenta), eq(cuentasCorrientes.tipo, 'cargo')))
-    .get()?.nombre ?? null
-
-  return {
-    venta,
-    clienteNombre,
-    pagos: pagosVenta,
-    items,
-  }
-}
-
-export function getHistorialDevoluciones(
-  filtros?: FiltrosDevoluciones,
-): { items: DevolucionCompleta[]; total: number } {
-  const db = getDb()
-  const condiciones: ReturnType<typeof and>[] = []
-  const buscar = filtros?.buscar?.trim()
-  if (filtros?.desde) condiciones.push(gte(devoluciones.fechaHora, filtros.desde))
-  if (filtros?.hasta) condiciones.push(lte(devoluciones.fechaHora, filtros.hasta))
-
-  if (buscar) {
-    const patron = `%${buscar}%`
-    condiciones.push(
-      or(
-        sql`cast(${devoluciones.id} as text) like ${patron}`,
-        sql`cast(${devoluciones.ventaId} as text) like ${patron}`,
-        exists(
-          db
-            .select({ id: detalleDevoluciones.id })
-            .from(detalleDevoluciones)
-            .innerJoin(detalleVentas, eq(detalleDevoluciones.detalleVentaId, detalleVentas.id))
-            .where(
-              and(
-                eq(detalleDevoluciones.devolucionId, devoluciones.id),
-                like(detalleVentas.descripcionItem, patron),
-              ),
-            ),
-        ),
-        exists(
-          db
-            .select({ id: cuentasCorrientes.id })
-            .from(cuentasCorrientes)
-            .innerJoin(clientes, eq(cuentasCorrientes.clienteId, clientes.id))
-            .where(
-              and(
-                eq(cuentasCorrientes.ventaId, devoluciones.ventaId),
-                eq(cuentasCorrientes.tipo, 'cargo'),
-                like(clientes.nombre, patron),
-              ),
-            ),
-        ),
-      )!,
+  const capacidades = new Map<number | null, number>()
+  for (const movimiento of ventasLotes) {
+    capacidades.set(
+      movimiento.loteId,
+      (capacidades.get(movimiento.loteId) ?? 0) + movimiento.cantidad,
     )
   }
-
-  const where = and(...condiciones)
-  const total = db.select({ total: count() }).from(devoluciones).where(where).get()?.total ?? 0
-  const limit = Math.min(100, Math.max(1, filtros?.limit ?? 20))
-  const offset = Math.max(0, filtros?.offset ?? 0)
-  const filas = db
-    .select()
-    .from(devoluciones)
-    .where(where)
-    .orderBy(desc(devoluciones.fechaHora), desc(devoluciones.id))
-    .limit(limit)
-    .offset(offset)
-    .all()
-  if (filas.length === 0) return { items: [], total }
-
-  const ids = filas.map((fila) => fila.id)
-  const itemsPorDevolucion = new Map<number, DevolucionCompleta['items']>()
-  for (const fila of db
-    .select({
-      id: detalleDevoluciones.id,
-      devolucionId: detalleDevoluciones.devolucionId,
-      detalleVentaId: detalleDevoluciones.detalleVentaId,
-      cantidad: detalleDevoluciones.cantidad,
-      importe: detalleDevoluciones.importe,
-      costo: detalleDevoluciones.costo,
-      gananciaRevertida: detalleDevoluciones.gananciaRevertida,
-      descripcionItem: detalleVentas.descripcionItem,
-    })
-    .from(detalleDevoluciones)
-    .innerJoin(detalleVentas, eq(detalleDevoluciones.detalleVentaId, detalleVentas.id))
-    .where(inArray(detalleDevoluciones.devolucionId, ids))
-    .orderBy(asc(detalleDevoluciones.id))
-    .all()) {
-    itemsPorDevolucion.set(fila.devolucionId, [
-      ...(itemsPorDevolucion.get(fila.devolucionId) ?? []),
-      fila,
-    ])
+  for (const [loteId, cantidad] of devueltasPorLote) {
+    capacidades.set(loteId, Math.max(0, (capacidades.get(loteId) ?? 0) - cantidad))
   }
 
-  const reintegrosPorDevolucion = new Map<number, ReintegroDevolucion[]>()
-  for (const fila of db
-    .select({
-      devolucionId: devolucionReintegros.devolucionId,
-      metodo: devolucionReintegros.metodo,
-      monto: sql<number>`coalesce(sum(${devolucionReintegros.monto}), 0)`,
-    })
-    .from(devolucionReintegros)
-    .where(inArray(devolucionReintegros.devolucionId, ids))
-    .groupBy(devolucionReintegros.devolucionId, devolucionReintegros.metodo)
-    .all()) {
-    reintegrosPorDevolucion.set(fila.devolucionId, [
-      ...(reintegrosPorDevolucion.get(fila.devolucionId) ?? []),
-      { metodo: fila.metodo, monto: fila.monto },
-    ])
+  let restante = input.cantidad
+  let stock = producto.stockActual
+  const asignaciones: { loteId: number | null; cantidad: number }[] = []
+  for (const movimiento of ventasLotes) {
+    if (restante <= 0) break
+    const capacidad = capacidades.get(movimiento.loteId) ?? 0
+    if (capacidad <= 0) continue
+    const loteDisponible = movimiento.loteId === null
+      ? null
+      : tx.select({ id: lotes.id }).from(lotes).where(eq(lotes.id, movimiento.loteId)).get()
+    if (movimiento.loteId !== null && !loteDisponible) continue
+    const cantidad = Math.min(capacidad, restante)
+    capacidades.set(movimiento.loteId, capacidad - cantidad)
+    asignaciones.push({ loteId: movimiento.loteId, cantidad })
+    restante = Math.round((restante - cantidad) * 1_000_000) / 1_000_000
   }
+  if (restante > 0) asignaciones.push({ loteId: null, cantidad: restante })
 
-  const cuentaDevueltaPorDevolucion = new Map(
-    db
-      .select({
-        devolucionId: devolucionMedios.devolucionId,
-        monto: sql<number>`coalesce(sum(${devolucionMedios.monto}), 0)`,
+  for (const asignacion of asignaciones) {
+    let loteId = asignacion.loteId
+    if (loteId === null) {
+      const resultado = tx
+        .insert(lotes)
+        .values({
+          productoId: input.productoId,
+          numeroLote: `ANUL-${input.ventaId}`,
+          fechaIngreso: input.ahora,
+          fechaVence: null,
+          costoUnitario: input.costoUnitario,
+          cantidadInicial: asignacion.cantidad,
+          cantidadActual: asignacion.cantidad,
+          creadoEn: input.ahora,
+        })
+        .run()
+      loteId = Number(resultado.lastInsertRowid)
+    } else {
+      const lote = tx.select().from(lotes).where(eq(lotes.id, loteId)).get()
+      if (!lote) throw new Error('El lote del ticket ya no existe')
+      tx.update(lotes)
+        .set({ cantidadActual: lote.cantidadActual + asignacion.cantidad })
+        .where(eq(lotes.id, loteId))
+        .run()
+    }
+
+    const anterior = stock
+    stock = Math.round((stock + asignacion.cantidad) * 1_000_000) / 1_000_000
+    tx.update(productos)
+      .set({ stockActual: stock, actualizadoEn: input.ahora })
+      .where(eq(productos.id, input.productoId))
+      .run()
+    tx.insert(movimientosStock)
+      .values({
+        productoId: input.productoId,
+        loteId,
+        ventaId: input.ventaId,
+        tipo: 'devolucion',
+        cantidad: asignacion.cantidad,
+        stockAnterior: anterior,
+        stockPosterior: stock,
+        motivo: input.motivo,
+        fechaHora: input.ahora,
       })
-      .from(devolucionMedios)
-      .where(
-        and(
-          inArray(devolucionMedios.devolucionId, ids),
-          eq(devolucionMedios.metodo, 'cuenta_corriente'),
-        ),
-      )
-      .groupBy(devolucionMedios.devolucionId)
-      .all()
-      .map((fila) => [fila.devolucionId, fila.monto]),
-  )
-  const cuentaReintegradaPorDevolucion = new Map(
-    db
-      .select({
-        devolucionId: devolucionReintegros.devolucionId,
-        monto: sql<number>`coalesce(sum(${devolucionReintegros.monto}), 0)`,
-      })
-      .from(devolucionReintegros)
-      .where(
-        and(
-          inArray(devolucionReintegros.devolucionId, ids),
-          isNotNull(devolucionReintegros.cuentaMovimientoOrigenId),
-        ),
-      )
-      .groupBy(devolucionReintegros.devolucionId)
-      .all()
-      .map((fila) => [fila.devolucionId, fila.monto]),
-  )
-
-  const clientePorVenta = new Map<number, string>()
-  const ventasIds = [...new Set(filas.map((fila) => fila.ventaId))]
-  for (const fila of db
-    .select({ ventaId: cuentasCorrientes.ventaId, nombre: clientes.nombre })
-    .from(cuentasCorrientes)
-    .innerJoin(clientes, eq(cuentasCorrientes.clienteId, clientes.id))
-    .where(and(inArray(cuentasCorrientes.ventaId, ventasIds), eq(cuentasCorrientes.tipo, 'cargo')))
-    .all()) {
-    if (fila.ventaId !== null) clientePorVenta.set(fila.ventaId, fila.nombre)
-  }
-
-  return {
-    total,
-    items: filas.map((fila) => ({
-      ...fila,
-      clienteNombre: clientePorVenta.get(fila.ventaId) ?? null,
-      deudaReducida: Math.max(
-        0,
-        Math.round(
-          ((cuentaDevueltaPorDevolucion.get(fila.id) ?? 0) -
-            (cuentaReintegradaPorDevolucion.get(fila.id) ?? 0)) *
-            100,
-        ) / 100,
-      ),
-      items: itemsPorDevolucion.get(fila.id) ?? [],
-      reintegros: reintegrosPorDevolucion.get(fila.id) ?? [],
-    })),
+      .run()
   }
 }
 
@@ -1667,7 +1794,11 @@ type AbonoAplicado = {
 function aplicacionesFifoCuentaCorriente(
   db: Pick<ReturnType<typeof getDb>, 'select'>,
   clienteId: number,
-): { deudaPorVenta: Map<number, number>; abonosPorVenta: Map<number, AbonoAplicado[]> } {
+): {
+  deudaPorVenta: Map<number, number>
+  saldoPorCargo: Map<number, number>
+  abonosPorVenta: Map<number, AbonoAplicado[]>
+} {
   // Las devoluciones ajustan el cargo y los reintegros descuentan el abono de origen antes de imputar FIFO.
   const movimientos = db
     .select()
@@ -1729,7 +1860,11 @@ function aplicacionesFifoCuentaCorriente(
       throw new Error('El historial de abonos contiene un medio de pago inválido')
     }
 
-    for (const cargo of saldos) {
+    const cargosAplicables = abono.ventaId === null
+      ? saldos
+      : saldos.filter((cargo) => cargo.ventaId === abono.ventaId)
+
+    for (const cargo of cargosAplicables) {
       if (restante <= 0) break
       if (cargo.saldo <= 0) continue
       const aplicado = Math.min(cargo.saldo, restante)
@@ -1753,25 +1888,30 @@ function aplicacionesFifoCuentaCorriente(
     }
   }
 
-  return { deudaPorVenta, abonosPorVenta }
+  return {
+    deudaPorVenta,
+    saldoPorCargo: new Map(saldos.map((cargo) => [cargo.id, cargo.saldo])),
+    abonosPorVenta,
+  }
 }
 
-export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevolucion | null {
-  if (typeof input.pin !== 'string') return null
-  const pin = input.pin.trim()
-  const contrasenaValida = tieneContrasena()
-    ? verifyPin(pin)
-    : sha256(pin) === MAESTRA_PASSWORD_HASH
-  if (!contrasenaValida) return null
-  if (!Number.isSafeInteger(input.ventaId) || input.ventaId < 1) throw new Error('Ticket inválido')
+type ResultadoAnulacionInterno = {
+  ventaId: number
+  total: number
+  unidadesRestituidas: number
+  montoReintegrado: number
+  deudaCancelada: number
+  reintegros: Array<{ metodo: Exclude<MetodoPago, 'cuenta_corriente'>; monto: number }>
+}
 
-  const db = getDb()
-  const ahora = new Date().toISOString()
-
-  return db.transaction((tx) => {
+function anularVentaEnTransaccion(
+  tx: Pick<ReturnType<typeof getDb>, 'select' | 'insert' | 'update'>,
+  input: Pick<AnularVentaInput, 'ventaId' | 'motivo'>,
+  ahora: string,
+): ResultadoAnulacionInterno {
     const venta = tx.select().from(ventas).where(eq(ventas.id, input.ventaId)).get()
-    if (!venta || venta.estado !== 'completada') {
-      throw new Error('El ticket no existe o no está completado')
+    if (!venta || (venta.estado !== 'completada' && venta.estado !== 'pendiente')) {
+      throw new Error('El ticket no existe o ya no se puede anular')
     }
     if (tx.select({ id: devoluciones.id }).from(devoluciones).where(eq(devoluciones.ventaId, venta.id)).get()) {
       throw new Error('Este ticket ya tiene una devolución completada')
@@ -1792,9 +1932,9 @@ export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevo
       .where(eq(detalleVentas.ventaId, venta.id))
       .orderBy(asc(detalleVentas.id))
       .all()
-    if (detalles.length === 0) throw new Error('El ticket no tiene artículos para devolver')
+    if (detalles.length === 0) throw new Error('El ticket no tiene artículos para anular')
 
-    const lineasDevueltas = detalles.map((detalle) => {
+    const lineasRestituidas = detalles.map((detalle) => {
       const importe = Math.round(detalle.subtotal * 100) / 100
       const costo = Math.round(detalle.costoUnitario * detalle.cantidad * 100) / 100
       return {
@@ -1807,19 +1947,19 @@ export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevo
     })
 
     const total = Math.round(venta.total * 100) / 100
-    const costo = Math.round(lineasDevueltas.reduce((suma, item) => suma + item.costo, 0) * 100) / 100
+    const costo = Math.round(lineasRestituidas.reduce((suma, item) => suma + item.costo, 0) * 100) / 100
     const gananciaRevertida = Math.round((total - costo) * 100) / 100
-    if (total <= 0) throw new Error('El importe de la devolución debe ser mayor a cero')
+    if (total <= 0) throw new Error('El importe de la anulación debe ser mayor a cero')
 
     const asignacionesPago = distribuirImporte(total, pagosVenta.map((pago) => pago.monto))
-    const devolucionPorMetodo = new Map<MetodoPago, number>()
+    const importeReintegradoPorMetodo = new Map<MetodoPago, number>()
     let montoCuentaCorriente = 0
     const reintegrosDirectos: { pagoId: number; metodo: Exclude<MetodoPago, 'cuenta_corriente'>; monto: number }[] = []
 
     pagosVenta.forEach((pago, indice) => {
       const importe = asignacionesPago[indice] ?? 0
       if (importe <= 0) return
-      devolucionPorMetodo.set(pago.metodo, (devolucionPorMetodo.get(pago.metodo) ?? 0) + importe)
+      importeReintegradoPorMetodo.set(pago.metodo, (importeReintegradoPorMetodo.get(pago.metodo) ?? 0) + importe)
       if (pago.metodo === 'cuenta_corriente') {
         montoCuentaCorriente += importe
       } else {
@@ -1840,12 +1980,13 @@ export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevo
       .get()
 
     let clienteCuentaId: number | null = null
+    let deudaPendiente = 0
     let reintegrosCuenta: { abonoId: number; metodo: Exclude<MetodoPago, 'cuenta_corriente'>; monto: number }[] = []
     if (montoCuentaCorriente > 0) {
       if (!cargoCuenta) throw new Error('No se encontró el cargo de cuenta corriente del ticket')
       clienteCuentaId = cargoCuenta.clienteId
       const aplicaciones = aplicacionesFifoCuentaCorriente(tx, cargoCuenta.clienteId)
-      const deudaPendiente = aplicaciones.deudaPorVenta.get(venta.id) ?? 0
+      deudaPendiente = aplicaciones.deudaPorVenta.get(venta.id) ?? 0
       const deudaReducida = Math.min(montoCuentaCorriente, deudaPendiente)
       const importeYaCobrado = Math.round((montoCuentaCorriente - deudaReducida) * 100) / 100
       const pagosAplicados = aplicaciones.abonosPorVenta.get(venta.id) ?? []
@@ -1875,7 +2016,7 @@ export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevo
         .where(eq(cajas.estado, 'abierta'))
         .orderBy(desc(cajas.id))
         .get()
-      cajaId = caja?.id ?? null
+      cajaId = caja?.id ?? venta.cajaId
     }
 
     const devolucion = tx
@@ -1892,11 +2033,11 @@ export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevo
       .get()
     const devolucionId = devolucion.id
 
-    for (const [metodo, monto] of devolucionPorMetodo) {
+    for (const [metodo, monto] of importeReintegradoPorMetodo) {
       tx.insert(devolucionMedios).values({ devolucionId, metodo, monto }).run()
     }
 
-    for (const item of lineasDevueltas) {
+    for (const item of lineasRestituidas) {
       tx.insert(detalleDevoluciones)
         .values({
           devolucionId,
@@ -1909,12 +2050,12 @@ export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevo
         .run()
 
       if (item.detalle.productoId !== null) {
-        reintegrarStockDevolucion(tx, {
+        reintegrarStockAnulacion(tx, {
           ventaId: venta.id,
-          devolucionId,
           productoId: item.detalle.productoId,
           cantidad: item.cantidad,
           costoUnitario: item.detalle.costoUnitario,
+          motivo: input.motivo,
           ahora,
         })
       }
@@ -1930,7 +2071,7 @@ export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevo
           metodo: 'cuenta_corriente',
           cajaId: null,
           abonoOrigenId: null,
-          nota: `Devolución #${devolucionId}`,
+          nota: `Anulación de venta #${devolucionId}`,
           fechaHora: ahora,
         })
         .run()
@@ -1959,7 +2100,7 @@ export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevo
           metodo: reintegro.metodo,
           cajaId: reintegro.metodo === 'efectivo' ? cajaId : null,
           abonoOrigenId: reintegro.abonoId,
-          nota: `Reintegro por devolución #${devolucionId}`,
+          nota: `Reintegro por anulación #${devolucionId}`,
           fechaHora: ahora,
         })
         .returning({ id: cuentasCorrientes.id })
@@ -1975,158 +2116,37 @@ export function processDevolucion(input: ProcesarDevolucionInput): ResultadoDevo
         .run()
     }
 
-    return { devolucionId, ventaId: venta.id, total, gananciaRevertida }
-  })
-}
-
-function reintegrarStockDevolucion(
-  tx: Pick<ReturnType<typeof getDb>, 'select' | 'insert' | 'update'>,
-  input: {
-    ventaId: number
-    devolucionId: number
-    productoId: number
-    cantidad: number
-    costoUnitario: number
-    ahora: string
-  },
-): void {
-  const producto = tx
-    .select({ stockActual: productos.stockActual })
-    .from(productos)
-    .where(eq(productos.id, input.productoId))
-    .get()
-  if (!producto) throw new Error('No se puede reintegrar stock porque el producto ya no existe')
-
-  const ventasLotes = tx
-    .select({ loteId: movimientosStock.loteId, cantidad: movimientosStock.cantidad })
-    .from(movimientosStock)
-    .where(
-      and(
-        eq(movimientosStock.ventaId, input.ventaId),
-        eq(movimientosStock.productoId, input.productoId),
-        eq(movimientosStock.tipo, 'venta'),
-      ),
-    )
-    .orderBy(asc(movimientosStock.id))
-    .all()
-  const devueltasPorLote = new Map<number | null, number>()
-  for (const movimiento of tx
-    .select({ loteId: movimientosStock.loteId, cantidad: sql<number>`coalesce(sum(${movimientosStock.cantidad}), 0)` })
-    .from(movimientosStock)
-    .where(
-      and(
-        eq(movimientosStock.ventaId, input.ventaId),
-        eq(movimientosStock.productoId, input.productoId),
-        eq(movimientosStock.tipo, 'devolucion'),
-      ),
-    )
-    .groupBy(movimientosStock.loteId)
-    .all()) {
-    devueltasPorLote.set(movimiento.loteId, movimiento.cantidad)
-  }
-
-  const capacidades = new Map<number | null, number>()
-  for (const movimiento of ventasLotes) {
-    capacidades.set(
-      movimiento.loteId,
-      (capacidades.get(movimiento.loteId) ?? 0) + movimiento.cantidad,
-    )
-  }
-  for (const [loteId, cantidad] of devueltasPorLote) {
-    capacidades.set(loteId, Math.max(0, (capacidades.get(loteId) ?? 0) - cantidad))
-  }
-
-  let restante = input.cantidad
-  let stock = producto.stockActual
-  const asignaciones: { loteId: number | null; cantidad: number }[] = []
-  for (const movimiento of ventasLotes) {
-    if (restante <= 0) break
-    const capacidad = capacidades.get(movimiento.loteId) ?? 0
-    if (capacidad <= 0) continue
-    const loteDisponible = movimiento.loteId === null
-      ? null
-      : tx.select({ id: lotes.id }).from(lotes).where(eq(lotes.id, movimiento.loteId)).get()
-    if (movimiento.loteId !== null && !loteDisponible) continue
-    const cantidad = Math.min(capacidad, restante)
-    capacidades.set(movimiento.loteId, capacidad - cantidad)
-    asignaciones.push({ loteId: movimiento.loteId, cantidad })
-    restante = Math.round((restante - cantidad) * 1_000_000) / 1_000_000
-  }
-  if (restante > 0) asignaciones.push({ loteId: null, cantidad: restante })
-
-  for (const asignacion of asignaciones) {
-    let loteId = asignacion.loteId
-    if (loteId === null) {
-      const resultado = tx
-        .insert(lotes)
-        .values({
-          productoId: input.productoId,
-          numeroLote: `DEV-${input.ventaId}-${input.devolucionId}`,
-          fechaIngreso: input.ahora,
-          fechaVence: null,
-          costoUnitario: input.costoUnitario,
-          cantidadInicial: asignacion.cantidad,
-          cantidadActual: asignacion.cantidad,
-          creadoEn: input.ahora,
-        })
-        .run()
-      loteId = Number(resultado.lastInsertRowid)
-    } else {
-      const lote = tx.select().from(lotes).where(eq(lotes.id, loteId)).get()
-      if (!lote) throw new Error('El lote del ticket ya no existe')
-      tx.update(lotes)
-        .set({ cantidadActual: lote.cantidadActual + asignacion.cantidad })
-        .where(eq(lotes.id, loteId))
-        .run()
-    }
-
-    const anterior = stock
-    stock = Math.round((stock + asignacion.cantidad) * 1_000_000) / 1_000_000
-    tx.update(productos)
-      .set({ stockActual: stock, actualizadoEn: input.ahora })
-      .where(eq(productos.id, input.productoId))
-      .run()
-    tx.insert(movimientosStock)
-      .values({
-        productoId: input.productoId,
-        loteId,
-        ventaId: input.ventaId,
-        tipo: 'devolucion',
-        cantidad: asignacion.cantidad,
-        stockAnterior: anterior,
-        stockPosterior: stock,
-        motivo: `Devolución #${input.devolucionId}`,
-        fechaHora: input.ahora,
+    tx.update(ventas)
+      .set({
+        estado: 'anulada',
+        motivoAnulacion: input.motivo,
+        anuladoEn: ahora,
       })
+      .where(eq(ventas.id, venta.id))
       .run()
-  }
+
+    const reintegrosPorMetodo = new Map<Exclude<MetodoPago, 'cuenta_corriente'>, number>()
+    for (const reintegro of reintegros) {
+      reintegrosPorMetodo.set(
+        reintegro.metodo,
+        (reintegrosPorMetodo.get(reintegro.metodo) ?? 0) + reintegro.monto,
+      )
+    }
+    const reintegrosRegistrados = [...reintegrosPorMetodo].map(([metodo, monto]) => ({ metodo, monto }))
+    const unidadesRestituidas = lineasRestituidas
+      .filter((item) => item.detalle.productoId !== null)
+      .reduce((suma, item) => suma + item.cantidad, 0)
+
+    return {
+      ventaId: venta.id,
+      total,
+      unidadesRestituidas,
+      montoReintegrado: reintegrosRegistrados.reduce((suma, item) => suma + item.monto, 0),
+      deudaCancelada: deudaPendiente,
+      reintegros: reintegrosRegistrados,
+    }
 }
 
-/**
- * Ranking de productos por unidades vendidas.
- *
- * Solo devuelve lo que TIENE ventas. No se completa con el resto del catálogo:
- * un producto que nunca salió no es "más vendidos", y rellenarlo convertiría el
- * modo en un orden por defecto con otro nombre.
- *
- * El `innerJoin` a `ventas` es de muchas a una y no multiplica filas, al revés
- * de unir las dos hijas de una misma venta. Sirve para excluir las anuladas: sus
- * líneas están en `detalle_ventas` como las de cualquier otra venta, así que sin
- * este filtro una venta anulada contaría como rotación y podría poner arriba un
- * producto que en realidad nadie se llevó.
- *
- * El `from` arranca en `productos` y no en `detalle_ventas` por dos motivos. Uno
- * tipográfico: `productos.id` no es nullable, así que el tipo de salida queda
- * `number` sin castear, mientras que `detalle_ventas.producto_id` sí lo es y
- * obligaría a un `as number` para afirmar algo que el join ya garantiza. El otro
- * es real: una línea con `producto_id` nulo (un ítem de combo) simplemente no
- * empata con ningún producto y desaparece sola, sin un filtro aparte.
- *
- * El desempate por nombre NO es decorativo. `sum(cantidad)` deja empates (dos
- * productos con 4 unidades, por ejemplo) y SQLite puede devolverlos en cualquier
- * orden entre consultas: sin desempate la grilla reordena sola dos cards cada
- * vez que se abre el modo.
- */
 export function getMasVendidos(limite: number): MasVendido[] {
   const db = getDb()
   const unidades = sql<number>`sum(${detalleVentas.cantidad})`
@@ -2136,7 +2156,7 @@ export function getMasVendidos(limite: number): MasVendido[] {
     .from(productos)
     .innerJoin(detalleVentas, eq(detalleVentas.productoId, productos.id))
     .innerJoin(ventas, eq(detalleVentas.ventaId, ventas.id))
-    .where(eq(ventas.estado, 'completada'))
+    .where(inArray(ventas.estado, ['completada', 'pendiente']))
     .groupBy(productos.id)
     .orderBy(desc(unidades), asc(productos.nombre))
     .limit(limite)
@@ -2145,10 +2165,13 @@ export function getMasVendidos(limite: number): MasVendido[] {
 
 export function getMovimientosStock(filtros?: FiltrosMovimientos): MovimientoStock[] {
   const db = getDb()
+  const condiciones: SQL[] = []
+  if (filtros?.productoId != null) condiciones.push(eq(movimientosStock.productoId, filtros.productoId))
+  if (filtros?.desde) condiciones.push(gte(movimientosStock.fechaHora, filtros.desde))
+  if (filtros?.hasta) condiciones.push(lte(movimientosStock.fechaHora, filtros.hasta))
   const base = db.select().from(movimientosStock)
-  const filtrado = filtros?.productoId != null
-    ? base.where(eq(movimientosStock.productoId, filtros.productoId))
-    : base
+  const condicion = and(...condiciones)
+  const filtrado = condicion ? base.where(condicion) : base
   const ordenado = filtrado.orderBy(desc(movimientosStock.fechaHora))
 
   return (filtros?.limit != null ? ordenado.limit(filtros.limit) : ordenado).all()
@@ -2160,7 +2183,7 @@ export function createAjusteStock(data: AjusteStockInput): void {
 
   db.transaction((tx) => {
     const filaProducto = tx
-      .select({ stockActual: productos.stockActual })
+      .select({ stockActual: productos.stockActual, costo: productos.costo })
       .from(productos)
       .where(eq(productos.id, data.productoId))
       .get()
@@ -2185,6 +2208,8 @@ export function createAjusteStock(data: AjusteStockInput): void {
         ventaId: null,
         tipo: data.tipo,
         cantidad: data.cantidad,
+        costoUnitarioReferencia: data.tipo === 'merma' ? filaProducto.costo : null,
+        fuenteCostoMerma: data.tipo === 'merma' ? 'referencia' : null,
         stockAnterior,
         stockPosterior,
         motivo: data.motivo,
@@ -2194,11 +2219,8 @@ export function createAjusteStock(data: AjusteStockInput): void {
   })
 }
 
-/** Suma `costo_unitario * cantidad` de las líneas. El costo va congelado en la línea, no en el producto. */
-const COSTO_COBRADO = sql<number>`coalesce(sum(${detalleVentas.costoUnitario} * ${detalleVentas.cantidad}), 0)`
-
-/** Ingreso de las líneas, desde el `subtotal` que `processSale` congeló al vender. */
-const MONTO_COBRADO = sql<number>`coalesce(sum(${detalleVentas.subtotal}), 0)`
+/** Importe vendido por línea, desde el `subtotal` congelado al completar el ticket. */
+const MONTO_VENDIDO = sql<number>`coalesce(sum(${detalleVentas.subtotal}), 0)`
 
 /**
  * `date(..., 'localtime')` y no `substr(fecha_hora, 1, 10)`.
@@ -2211,7 +2233,7 @@ const MONTO_COBRADO = sql<number>`coalesce(sum(${detalleVentas.subtotal}), 0)`
 const DIA_LOCAL = sql<string>`date(${ventas.fechaHora}, 'localtime')`
 
 /**
- * Un resumen de ventas, sus costos y su resultado.
+ * Un resumen de ventas, sin valoraciones de costo.
  *
  * Cada agregado va en su propia consulta. `detalle_ventas` es uno-a-varios con
  * `ventas` y `pagos` es uno-a-uno, así que un `join` plano multiplica filas y
@@ -2271,9 +2293,6 @@ function getResumenMovimientos(
  * una `devolucion` devuelve mercadería vendible: sumarlas mezcla cosas
  * distintas y el número deja de significar "se perdió".
  *
- * El costo sale de `productos.costo` y NO del lote: `movimientos_stock` no
- * congela el costo al momento de la merma, así que esto es "a lo que hoy cuesta",
- * no "lo que salió esa plata ese día".
  */
 function getResumenPerdidas(
   db: ReturnType<typeof getDb>,
@@ -2284,36 +2303,29 @@ function getResumenPerdidas(
   if (filtros?.desde) condiciones.push(gte(movimientosStock.fechaHora, filtros.desde))
   if (filtros?.hasta) condiciones.push(lte(movimientosStock.fechaHora, filtros.hasta))
 
-  const porProducto = db
+  const filas = db
     .select({
+      id: movimientosStock.id,
       productoId: movimientosStock.productoId,
-      nombre: sql<string>`coalesce(${productos.nombre}, 'Producto eliminado')`,
-      unidades: sql<number>`coalesce(sum(abs(${movimientosStock.cantidad})), 0)`,
-      costoUnitario: sql<number>`coalesce(${productos.costo}, 0)`,
-      perdido: sql<number>`coalesce(sum(abs(${movimientosStock.cantidad}) * ${productos.costo}), 0)`,
+      loteId: movimientosStock.loteId,
+      ventaId: movimientosStock.ventaId,
+      tipo: movimientosStock.tipo,
+      cantidad: movimientosStock.cantidad,
+      costoUnitarioReferencia: movimientosStock.costoUnitarioReferencia,
+      fuenteCostoMerma: movimientosStock.fuenteCostoMerma,
+      stockAnterior: movimientosStock.stockAnterior,
+      stockPosterior: movimientosStock.stockPosterior,
+      motivo: movimientosStock.motivo,
+      fechaHora: movimientosStock.fechaHora,
+      nombreProducto: sql<string>`coalesce(${productos.nombre}, 'Producto sin referencia')`,
     })
     .from(movimientosStock)
     .leftJoin(productos, eq(movimientosStock.productoId, productos.id))
     .where(and(...condiciones))
-    .groupBy(movimientosStock.productoId, productos.nombre, productos.costo)
-    .orderBy(desc(sql`sum(abs(${movimientosStock.cantidad}) * ${productos.costo})`))
+    .orderBy(desc(movimientosStock.fechaHora), desc(movimientosStock.id))
     .all()
 
-  const totalMermas = db
-    .select({
-      cantidad: sql<number>`count(*)`,
-      unidades: sql<number>`coalesce(sum(abs(${movimientosStock.cantidad})), 0)`,
-    })
-    .from(movimientosStock)
-    .where(and(...condiciones))
-    .get()
-
-  return {
-    cantidadMermas: totalMermas?.cantidad ?? 0,
-    unidadesPerdidas: totalMermas?.unidades ?? 0,
-    plataPerdida: porProducto.reduce((acc, fila) => acc + fila.perdido, 0),
-    porProducto,
-  }
+  return construirResumenPerdidas(filas)
 }
 
 /**
@@ -2332,14 +2344,13 @@ function getResumenCortes(
   if (filtros?.desde) condiciones.push(gte(cajas.fechaCierre, filtros.desde))
   if (filtros?.hasta) condiciones.push(lte(cajas.fechaCierre, filtros.hasta))
 
-  const cortes = db
+  const cortesBase = db
     .select({
       id: cajas.id,
       empleadoNombre: empleados.nombre,
       montoInicial: cajas.montoInicial,
       montoEsperado: cajas.montoEsperado,
       montoReal: cajas.montoReal,
-      diferencia: cajas.diferencia,
       fechaApertura: cajas.fechaApertura,
       fechaCierre: cajas.fechaCierre,
       observaciones: cajas.observaciones,
@@ -2349,58 +2360,64 @@ function getResumenCortes(
     .where(and(...condiciones))
     .orderBy(desc(cajas.fechaCierre))
     .all()
+  const cortes = cortesBase.map((corte) => ({
+    ...corte,
+    diferencia: diferenciaArqueo(corte.montoEsperado, corte.montoReal),
+  }))
 
   return {
     cantidad: cortes.length,
+    cortesConDatos: cortes.filter((corte) => corte.diferencia !== null).length,
+    sinDatosArqueo: cortes.filter((corte) => corte.diferencia === null).length,
     diferenciaTotal: cortes.reduce((acc, corte) => acc + (corte.diferencia ?? 0), 0),
-    conDescuadre: cortes.filter((corte) => (corte.diferencia ?? 0) !== 0).length,
+    conDescuadre: cortes.filter((corte) => corte.diferencia !== null && corte.diferencia !== 0).length,
     cortes,
   }
 }
 
 export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
   const db = getDb()
-  const condiciones: ReturnType<typeof and>[] = [eq(ventas.estado, 'completada')]
+  const condicionesPeriodo: ReturnType<typeof and>[] = []
 
-  if (filtros?.desde) condiciones.push(gte(ventas.fechaHora, filtros.desde))
-  if (filtros?.hasta) condiciones.push(lte(ventas.fechaHora, filtros.hasta))
+  if (filtros?.desde) condicionesPeriodo.push(gte(ventas.fechaHora, filtros.desde))
+  if (filtros?.hasta) condicionesPeriodo.push(lte(ventas.fechaHora, filtros.hasta))
+  const ventasDelPeriodo = db
+    .select({ id: ventas.id })
+    .from(ventas)
+    .where(and(...condicionesPeriodo))
+    .all()
+  sincronizarEstadosCuentaCorriente(db, ventasDelPeriodo.map((venta) => venta.id))
+
+  const condiciones: ReturnType<typeof and>[] = [eq(ventas.estado, 'completada'), ...condicionesPeriodo]
   const condicion = and(...condiciones)
-  // El resultado reconoce la devolución en la fecha en que se completó, no en la fecha de la venta original.
+  const condicionesPagos: ReturnType<typeof and>[] = [ne(pagos.metodo, 'cuenta_corriente')]
+  if (filtros?.desde) condicionesPagos.push(gte(pagos.fechaHora, filtros.desde))
+  if (filtros?.hasta) condicionesPagos.push(lte(pagos.fechaHora, filtros.hasta))
+  const condicionPagos = and(...condicionesPagos)
+  // Las devoluciones se aplican al ticket completado; los reintegros de caja usan su fecha propia.
   const condicionesDevoluciones: ReturnType<typeof and>[] = []
   if (filtros?.desde) condicionesDevoluciones.push(gte(devoluciones.fechaHora, filtros.desde))
   if (filtros?.hasta) condicionesDevoluciones.push(lte(devoluciones.fechaHora, filtros.hasta))
-  const condicionDevoluciones = and(...condicionesDevoluciones)
+  const condicionDevoluciones = and(...condicionesDevoluciones, eq(ventas.estado, 'completada'))
+  const condicionesReintegros: ReturnType<typeof and>[] = []
+  if (filtros?.desde) condicionesReintegros.push(gte(devoluciones.fechaHora, filtros.desde))
+  if (filtros?.hasta) condicionesReintegros.push(lte(devoluciones.fechaHora, filtros.hasta))
+  const condicionReintegros = and(...condicionesReintegros)
 
   const resumenDevoluciones = db
     .select({
-      cantidad: count(),
       total: sql<number>`coalesce(sum(${devoluciones.total}), 0)`,
-      costo: sql<number>`coalesce(sum(${devoluciones.costo}), 0)`,
-      gananciaRevertida: sql<number>`coalesce(sum(${devoluciones.gananciaRevertida}), 0)`,
     })
     .from(devoluciones)
+    .innerJoin(ventas, eq(ventas.id, devoluciones.ventaId))
     .where(condicionDevoluciones)
     .get()
-  const unidadesDevueltas = db
-    .select({ unidades: sql<number>`coalesce(sum(${detalleDevoluciones.cantidad}), 0)` })
-    .from(detalleDevoluciones)
-    .innerJoin(devoluciones, eq(detalleDevoluciones.devolucionId, devoluciones.id))
-    .where(condicionDevoluciones)
-    .get()?.unidades ?? 0
-
   const ventasTotales = db
     .select({
       total: sql<number>`coalesce(sum(${ventas.total}), 0)`,
       cantidad: sql<number>`count(*)`,
     })
     .from(ventas)
-    .where(condicion)
-    .get()
-
-  const costoTotal = db
-    .select({ costo: COSTO_COBRADO })
-    .from(detalleVentas)
-    .innerJoin(ventas, eq(detalleVentas.ventaId, ventas.id))
     .where(condicion)
     .get()
 
@@ -2411,7 +2428,7 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
     })
     .from(pagos)
     .innerJoin(ventas, eq(pagos.ventaId, ventas.id))
-    .where(condicion)
+    .where(condicionPagos)
     .groupBy(pagos.metodo)
     .all()
 
@@ -2422,15 +2439,43 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
     })
     .from(devolucionMedios)
     .innerJoin(devoluciones, eq(devolucionMedios.devolucionId, devoluciones.id))
-    .where(condicionDevoluciones)
+    .innerJoin(ventas, eq(ventas.id, devoluciones.ventaId))
+    .where(and(condicionReintegros, ne(devolucionMedios.metodo, 'cuenta_corriente')))
     .groupBy(devolucionMedios.metodo)
     .all()
-  const montoDevueltoPorMetodo = new Map(metodosDevueltos.map((fila) => [fila.metodo, fila.monto]))
-  const filasMetodo = metodosBrutos
-    .map((fila) => ({
-      ...fila,
-      monto: Math.round((fila.monto - (montoDevueltoPorMetodo.get(fila.metodo) ?? 0)) * 100) / 100,
-    }))
+
+  const condicionesCuenta: ReturnType<typeof and>[] = [
+    inArray(cuentasCorrientes.tipo, ['abono', 'reintegro']),
+    isNotNull(cuentasCorrientes.metodo),
+    ne(cuentasCorrientes.metodo, 'cuenta_corriente'),
+  ]
+  if (filtros?.desde) condicionesCuenta.push(gte(cuentasCorrientes.fechaHora, filtros.desde))
+  if (filtros?.hasta) condicionesCuenta.push(lte(cuentasCorrientes.fechaHora, filtros.hasta))
+  const condicionCuenta = and(...condicionesCuenta)
+  const movimientosCuentaPorMetodo = db
+    .select({
+      metodo: cuentasCorrientes.metodo,
+      monto: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'abono' then ${cuentasCorrientes.monto} else -${cuentasCorrientes.monto} end), 0)`,
+    })
+    .from(cuentasCorrientes)
+    .where(condicionCuenta)
+    .groupBy(cuentasCorrientes.metodo)
+    .all()
+
+  const montosPorMetodo = new Map<MetodoPago, number>()
+  for (const fila of metodosBrutos) {
+    montosPorMetodo.set(fila.metodo, (montosPorMetodo.get(fila.metodo) ?? 0) + fila.monto)
+  }
+  for (const fila of metodosDevueltos) {
+    montosPorMetodo.set(fila.metodo, (montosPorMetodo.get(fila.metodo) ?? 0) - fila.monto)
+  }
+  for (const fila of movimientosCuentaPorMetodo) {
+    if (fila.metodo !== null) {
+      montosPorMetodo.set(fila.metodo, (montosPorMetodo.get(fila.metodo) ?? 0) + fila.monto)
+    }
+  }
+  const filasMetodo = [...montosPorMetodo]
+    .map(([metodo, monto]) => ({ metodo, monto: Math.round(monto * 100) / 100 }))
     .filter((fila) => fila.monto !== 0)
 
   const vendidosBrutos = db
@@ -2438,9 +2483,7 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
       productoId: detalleVentas.productoId,
       nombre: productos.nombre,
       cantidad: sql<number>`coalesce(sum(${detalleVentas.cantidad}), 0)`,
-      monto: MONTO_COBRADO,
-      costo: COSTO_COBRADO,
-      margen: sql<number>`${MONTO_COBRADO} - ${COSTO_COBRADO}`,
+      monto: MONTO_VENDIDO,
     })
     .from(detalleVentas)
     .innerJoin(ventas, eq(detalleVentas.ventaId, ventas.id))
@@ -2455,11 +2498,11 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
       nombre: productos.nombre,
       cantidad: sql<number>`coalesce(sum(${detalleDevoluciones.cantidad}), 0)`,
       monto: sql<number>`coalesce(sum(${detalleDevoluciones.importe}), 0)`,
-      costo: sql<number>`coalesce(sum(${detalleDevoluciones.costo}), 0)`,
     })
     .from(detalleDevoluciones)
     .innerJoin(devoluciones, eq(detalleDevoluciones.devolucionId, devoluciones.id))
     .innerJoin(detalleVentas, eq(detalleDevoluciones.detalleVentaId, detalleVentas.id))
+    .innerJoin(ventas, eq(ventas.id, devoluciones.ventaId))
     .innerJoin(productos, eq(detalleVentas.productoId, productos.id))
     .where(and(condicionDevoluciones, isNotNull(detalleVentas.productoId)))
     .groupBy(detalleVentas.productoId, productos.nombre)
@@ -2475,29 +2518,26 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
       nombre: fila.nombre,
       cantidad: 0,
       monto: 0,
-      costo: 0,
-      margen: 0,
     }
     ventaNeta.cantidad -= fila.cantidad
     ventaNeta.monto -= fila.monto
-    ventaNeta.costo -= fila.costo
-    ventaNeta.margen = ventaNeta.monto - ventaNeta.costo
     rankingPorProducto.set(fila.productoId, ventaNeta)
   }
   const masVendidos = [...rankingPorProducto.values()]
     .sort((a, b) => b.cantidad - a.cantidad || a.nombre.localeCompare(b.nombre))
     .slice(0, filtros?.topProductos ?? 5)
+  const mayorIngreso = [...rankingPorProducto.values()]
+    .sort((a, b) => b.monto - a.monto || a.nombre.localeCompare(b.nombre))
+    .slice(0, filtros?.topProductos ?? 5)
 
-  // La serie diaria va en DOS consultas cruzadas en JS, no en una sola con
+  // La serie diaria va en consultas separadas, no en una sola con
   // `join`. `detalle_ventas` duplica cada venta por la cantidad de sus ítems:
-  // con `join` plano, una venta de $100 con tres líneas suma $300, y `count(*)`
-  // contaría tres ventas donde hubo una. `count(distinct ventas.id)` arregla
-  // el conteo pero deja el monto inflado igual, así que el corte va por tabla.
+  // con `join` plano, `count(*)` contaría tres ventas donde hubo una. Además,
+  // los cobros y abonos tienen fechas propias, distintas de la fecha del ticket.
   const diaTotales = db
     .select({
       fecha: DIA_LOCAL,
       ventas: sql<number>`count(*)`,
-      total: sql<number>`coalesce(sum(${ventas.total}), 0)`,
     })
     .from(ventas)
     .where(condicion)
@@ -2505,11 +2545,34 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
     .orderBy(asc(DIA_LOCAL))
     .all()
 
+  const diaPago = sql<string>`date(${pagos.fechaHora}, 'localtime')`
+  const pagosPorDia = db
+    .select({
+      fecha: diaPago,
+      total: sql<number>`coalesce(sum(${pagos.monto}), 0)`,
+    })
+    .from(pagos)
+    .innerJoin(ventas, eq(pagos.ventaId, ventas.id))
+    .where(condicionPagos)
+    .groupBy(diaPago)
+    .all()
+
+  const diaCuenta = sql<string>`date(${cuentasCorrientes.fechaHora}, 'localtime')`
+  const abonosPorDia = db
+    .select({
+      fecha: diaCuenta,
+      abonos: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'abono' then 1 else 0 end), 0)`,
+      total: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'abono' then ${cuentasCorrientes.monto} else -${cuentasCorrientes.monto} end), 0)`,
+    })
+    .from(cuentasCorrientes)
+    .where(condicionCuenta)
+    .groupBy(diaCuenta)
+    .all()
+
   const diaItems = db
     .select({
       fecha: DIA_LOCAL,
       unidades: sql<number>`coalesce(sum(${detalleVentas.cantidad}), 0)`,
-      costo: COSTO_COBRADO,
     })
     .from(detalleVentas)
     .innerJoin(ventas, eq(detalleVentas.ventaId, ventas.id))
@@ -2524,12 +2587,23 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
     .select({
       fecha: diaDevoluciones,
       unidades: sql<number>`coalesce(sum(${detalleDevoluciones.cantidad}), 0)`,
-      total: sql<number>`coalesce(sum(${detalleDevoluciones.importe}), 0)`,
-      costo: sql<number>`coalesce(sum(${detalleDevoluciones.costo}), 0)`,
     })
     .from(detalleDevoluciones)
     .innerJoin(devoluciones, eq(detalleDevoluciones.devolucionId, devoluciones.id))
+    .innerJoin(ventas, eq(ventas.id, devoluciones.ventaId))
     .where(condicionDevoluciones)
+    .groupBy(diaDevoluciones)
+    .all()
+
+  const devolucionesMediosPorDia = db
+    .select({
+      fecha: diaDevoluciones,
+      total: sql<number>`coalesce(sum(${devolucionMedios.monto}), 0)`,
+    })
+    .from(devolucionMedios)
+    .innerJoin(devoluciones, eq(devolucionMedios.devolucionId, devoluciones.id))
+    .innerJoin(ventas, eq(ventas.id, devoluciones.ventaId))
+    .where(and(condicionReintegros, ne(devolucionMedios.metodo, 'cuenta_corriente')))
     .groupBy(diaDevoluciones)
     .all()
 
@@ -2538,30 +2612,46 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
     porDia.set(fila.fecha, {
       fecha: fila.fecha,
       ventas: fila.ventas,
+      abonos: 0,
       unidades: itemsPorDia.get(fila.fecha)?.unidades ?? 0,
-      total: fila.total,
-      costo: itemsPorDia.get(fila.fecha)?.costo ?? 0,
+      total: 0,
     })
+  }
+  for (const fila of pagosPorDia) {
+    const previo = porDia.get(fila.fecha) ?? { fecha: fila.fecha, ventas: 0, abonos: 0, unidades: 0, total: 0 }
+    porDia.set(fila.fecha, { ...previo, total: previo.total + fila.total })
+  }
+  for (const fila of abonosPorDia) {
+    const previo = porDia.get(fila.fecha) ?? { fecha: fila.fecha, ventas: 0, abonos: 0, unidades: 0, total: 0 }
+    porDia.set(fila.fecha, {
+      ...previo,
+      abonos: previo.abonos + fila.abonos,
+      total: previo.total + fila.total,
+    })
+  }
+  for (const fila of devolucionesMediosPorDia) {
+    const previo = porDia.get(fila.fecha) ?? { fecha: fila.fecha, ventas: 0, abonos: 0, unidades: 0, total: 0 }
+    porDia.set(fila.fecha, { ...previo, total: previo.total - fila.total })
   }
   for (const fila of devolucionesPorDia) {
     const previo = porDia.get(fila.fecha) ?? {
       fecha: fila.fecha,
       ventas: 0,
+      abonos: 0,
       unidades: 0,
       total: 0,
-      costo: 0,
     }
     porDia.set(fila.fecha, {
       ...previo,
       unidades: previo.unidades - fila.unidades,
-      total: Math.round((previo.total - fila.total) * 100) / 100,
-      costo: Math.round((previo.costo - fila.costo) * 100) / 100,
     })
   }
-  const ventasPorDia = [...porDia.values()].sort((a, b) => a.fecha.localeCompare(b.fecha))
+  const ventasPorDia = [...porDia.values()]
+    .map((fila) => ({ ...fila, total: Math.round(fila.total * 100) / 100 }))
+    .sort((a, b) => a.fecha.localeCompare(b.fecha))
 
   const totalVentas = Math.round(((ventasTotales?.total ?? 0) - (resumenDevoluciones?.total ?? 0)) * 100) / 100
-  const totalCosto = Math.round(((costoTotal?.costo ?? 0) - (resumenDevoluciones?.costo ?? 0)) * 100) / 100
+  const totalCobrado = Math.round(filasMetodo.reduce((suma, fila) => suma + fila.monto, 0) * 100) / 100
 
   const cajaActiva = db
     .select()
@@ -2584,6 +2674,13 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
   // el número con el que `closeCaja` calcula la diferencia, y el arqueo
   // mostraría un esperado que no cuadra con el cierre.
   if (cajaActiva) {
+    const ventasCajaActiva = db
+      .select({ id: ventas.id })
+      .from(ventas)
+      .where(eq(ventas.cajaId, cajaActiva.id))
+      .all()
+    sincronizarEstadosCuentaCorriente(db, ventasCajaActiva.map((venta) => venta.id))
+
     const resumenCaja = db
       .select({
         monto: sql<number>`coalesce(sum(${ventas.total}), 0)`,
@@ -2607,21 +2704,14 @@ export function getReportesSummary(filtros?: FiltrosReportes): ReportesSummary {
     caja,
     ventasPorMetodo: filasMetodo,
     productosMasVendidos: masVendidos,
+    productosMayorIngreso: mayorIngreso,
     ventasPorDia,
     totalVentas,
-    totalCosto,
-    resultado: totalVentas - totalCosto,
+    totalCobrado,
     cantVentas: ventasTotales?.cantidad ?? 0,
     movimientos: getResumenMovimientos(db, filtros),
     perdidas: getResumenPerdidas(db, filtros),
     cortes: getResumenCortes(db, filtros),
-    devoluciones: {
-      cantidad: resumenDevoluciones?.cantidad ?? 0,
-      unidades: unidadesDevueltas,
-      total: resumenDevoluciones?.total ?? 0,
-      costo: resumenDevoluciones?.costo ?? 0,
-      gananciaRevertida: resumenDevoluciones?.gananciaRevertida ?? 0,
-    },
   }
 }
 export function updateLote(
@@ -2692,7 +2782,8 @@ export function updateLote(
   })
 }
 
-export function deleteLote(id: number): void {
+export function deleteLote(id: number, pin?: string): void {
+  autorizarProteccion('eliminarLotes', pin)
   const db = getDb()
   const ahora = new Date().toISOString()
 
@@ -2771,6 +2862,7 @@ export function crearMovimientoStock(data: CrearMovimientoInput): void {
     if (stockPosteriorProducto < 0) throw new Error('El movimiento dejaría stock negativo en el producto')
 
     let loteDestinoId = data.loteId || null
+    let costoLoteDestino: number | null = null
 
     // 2. Handle Lot logic
     if (data.tipo === 'entrada') {
@@ -2802,12 +2894,14 @@ export function crearMovimientoStock(data: CrearMovimientoInput): void {
     } else if (loteDestinoId) {
       // Ajustes/Mermas en lote existente
       const filaLote = tx
-        .select({ cantidadActual: lotes.cantidadActual })
+        .select({ cantidadActual: lotes.cantidadActual, costoUnitario: lotes.costoUnitario, productoId: lotes.productoId })
         .from(lotes)
         .where(eq(lotes.id, loteDestinoId))
         .get()
 
       if (!filaLote) throw new Error('Lote no encontrado')
+      if (filaLote.productoId !== data.productoId) throw new Error('El lote no pertenece al producto seleccionado')
+      costoLoteDestino = filaLote.costoUnitario
 
       const stockPosteriorLote = filaLote.cantidadActual + delta
 
@@ -2833,6 +2927,12 @@ export function crearMovimientoStock(data: CrearMovimientoInput): void {
         ventaId: null,
         tipo: data.tipo,
         cantidad: data.cantidad,
+        costoUnitarioReferencia: data.tipo === 'merma'
+          ? costoLoteDestino ?? filaProducto.costo
+          : null,
+        fuenteCostoMerma: data.tipo === 'merma'
+          ? loteDestinoId === null ? 'referencia' : 'lote'
+          : null,
         stockAnterior: stockAnteriorProducto,
         stockPosterior: stockPosteriorProducto,
         motivo: data.motivo || null,
@@ -2877,7 +2977,7 @@ function saldosPorCliente(db: SelectDb): Map<number, ResumenSaldos> {
     .select({
       clienteId: cuentasCorrientes.clienteId,
       totalCargos: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'cargo' then ${cuentasCorrientes.monto} else 0 end), 0)`,
-      totalAbonos: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'abono' then ${cuentasCorrientes.monto} else 0 end), 0)`,
+      totalAbonos: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'abono' then ${cuentasCorrientes.monto} when ${cuentasCorrientes.tipo} = 'reintegro' then -${cuentasCorrientes.monto} else 0 end), 0)`,
       totalDevoluciones: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'devolucion' then ${cuentasCorrientes.monto} else 0 end), 0)`,
       totalReintegros: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'reintegro' then ${cuentasCorrientes.monto} else 0 end), 0)`,
       cantidadMovimientos: count(),
@@ -2914,8 +3014,7 @@ export function getClientes(opciones?: { incluirInactivos?: boolean }): ClienteC
         saldo:
           (saldo?.totalCargos ?? 0) -
           (saldo?.totalAbonos ?? 0) -
-          (saldo?.totalDevoluciones ?? 0) +
-          (saldo?.totalReintegros ?? 0),
+          (saldo?.totalDevoluciones ?? 0),
         cantidadMovimientos: saldo?.cantidadMovimientos ?? 0,
         ultimoMovimiento: saldo?.ultimoMovimiento ?? null,
       }
@@ -2983,10 +3082,49 @@ export function updateCliente(id: number, input: ClienteInput): void {
     .run()
 }
 
-/**
- * Se archiva en vez de borrarse: los movimientos del libro mayor son la prueba
- * de la deuda, y sin ellos el historial quedaría huérfano.
- */
+export function eliminarCliente(id: number, pin?: string): void {
+  autorizarProteccion('eliminarClientes', pin)
+  const db = getDb()
+
+  db.transaction((tx) => {
+    const cliente = tx.select({ id: clientes.id }).from(clientes).where(eq(clientes.id, id)).get()
+    if (!cliente) throw new Error('El cliente no existe')
+
+    const saldo = tx
+      .select({
+        saldo: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'cargo' or ${cuentasCorrientes.tipo} = 'reintegro' then ${cuentasCorrientes.monto} when ${cuentasCorrientes.tipo} = 'abono' or ${cuentasCorrientes.tipo} = 'devolucion' then -${cuentasCorrientes.monto} else 0 end), 0)`,
+      })
+      .from(cuentasCorrientes)
+      .where(eq(cuentasCorrientes.clienteId, id))
+      .get()?.saldo ?? 0
+
+    if (Math.round(saldo * 100) / 100 > 0) {
+      throw new Error('No se puede eliminar un cliente con deuda pendiente')
+    }
+
+    const movimientos = tx
+      .select({ id: cuentasCorrientes.id })
+      .from(cuentasCorrientes)
+      .where(eq(cuentasCorrientes.clienteId, id))
+      .all()
+    const movimientoIds = movimientos.map((movimiento) => movimiento.id)
+
+    if (movimientoIds.length > 0) {
+      tx.update(cuentasCorrientes)
+        .set({ abonoOrigenId: null })
+        .where(inArray(cuentasCorrientes.abonoOrigenId, movimientoIds))
+        .run()
+      tx.update(devolucionReintegros)
+        .set({ cuentaMovimientoOrigenId: null })
+        .where(inArray(devolucionReintegros.cuentaMovimientoOrigenId, movimientoIds))
+        .run()
+      tx.delete(cuentasCorrientes).where(inArray(cuentasCorrientes.id, movimientoIds)).run()
+    }
+
+    tx.delete(clientes).where(eq(clientes.id, id)).run()
+  })
+}
+
 export function archivarCliente(id: number): void {
   getDb()
     .update(clientes)
@@ -2995,9 +3133,22 @@ export function archivarCliente(id: number): void {
     .run()
 }
 
+export function toggleCliente(id: number, activo: boolean): Cliente {
+  const cliente = getDb()
+    .update(clientes)
+    .set({ activo })
+    .where(eq(clientes.id, id))
+    .returning()
+    .get()
+
+  if (!cliente) throw new Error('El cliente no existe')
+  return cliente
+}
+
 export function getMovimientosCuentaCorriente(
   filtros?: FiltrosCuentaCorriente,
 ): MovimientoCuentaCorriente[] {
+  const db = getDb()
   const condiciones: SQL[] = []
 
   if (filtros?.clienteId !== undefined) {
@@ -3006,7 +3157,7 @@ export function getMovimientosCuentaCorriente(
   if (filtros?.desde) condiciones.push(gte(cuentasCorrientes.fechaHora, filtros.desde))
   if (filtros?.hasta) condiciones.push(lte(cuentasCorrientes.fechaHora, filtros.hasta))
 
-  return getDb()
+  const movimientos = db
     .select({
       id: cuentasCorrientes.id,
       clienteId: cuentasCorrientes.clienteId,
@@ -3020,6 +3171,7 @@ export function getMovimientosCuentaCorriente(
       fechaHora: cuentasCorrientes.fechaHora,
       clienteNombre: clientes.nombre,
       ventaTotal: ventas.total,
+      ventaEstado: ventas.estado,
     })
     .from(cuentasCorrientes)
     .innerJoin(clientes, eq(cuentasCorrientes.clienteId, clientes.id))
@@ -3028,6 +3180,50 @@ export function getMovimientosCuentaCorriente(
     .orderBy(desc(cuentasCorrientes.fechaHora), desc(cuentasCorrientes.id))
     .limit(filtros?.limit ?? 200)
     .all()
+
+  const ventaIds = [...new Set(
+    movimientos.flatMap((movimiento) =>
+      movimiento.tipo === 'cargo' && movimiento.ventaId !== null ? [movimiento.ventaId] : [],
+    ),
+  )]
+  const itemsPorVenta = new Map<number, MovimientoCuentaCorrienteItem[]>()
+  const saldosPorCargo = new Map<number, number>()
+
+  for (const clienteId of new Set(movimientos.map((movimiento) => movimiento.clienteId))) {
+    const aplicaciones = aplicacionesFifoCuentaCorriente(db, clienteId)
+    for (const [cargoId, saldo] of aplicaciones.saldoPorCargo) {
+      saldosPorCargo.set(cargoId, saldo)
+    }
+  }
+
+  if (ventaIds.length > 0) {
+    const items = db
+      .select({
+        ...getTableColumns(detalleVentas),
+        imgPath: productos.imgPath,
+      })
+      .from(detalleVentas)
+      .leftJoin(productos, eq(detalleVentas.productoId, productos.id))
+      .where(inArray(detalleVentas.ventaId, ventaIds))
+      .orderBy(asc(detalleVentas.id))
+      .all()
+
+    for (const item of items) {
+      const actuales = itemsPorVenta.get(item.ventaId) ?? []
+      itemsPorVenta.set(item.ventaId, [...actuales, item])
+    }
+  }
+
+  return movimientos.map(({ ventaEstado, ...movimiento }) => ({
+    ...movimiento,
+    ventaAnulada: movimiento.ventaId !== null && ventaEstado === 'anulada',
+    saldoPendiente: movimiento.tipo === 'cargo'
+      ? saldosPorCargo.get(movimiento.id) ?? movimiento.monto
+      : undefined,
+    items: movimiento.tipo === 'cargo' && movimiento.ventaId !== null
+      ? itemsPorVenta.get(movimiento.ventaId) ?? []
+      : [],
+  }))
 }
 
 export function getResumenCuentasCorrientes(): ResumenCuentasCorrientes {
@@ -3036,7 +3232,7 @@ export function getResumenCuentasCorrientes(): ResumenCuentasCorrientes {
   const totales = db
     .select({
       totalCargos: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'cargo' then ${cuentasCorrientes.monto} else 0 end), 0)`,
-      totalAbonos: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'abono' then ${cuentasCorrientes.monto} else 0 end), 0)`,
+      totalAbonos: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'abono' then ${cuentasCorrientes.monto} when ${cuentasCorrientes.tipo} = 'reintegro' then -${cuentasCorrientes.monto} else 0 end), 0)`,
       totalDevoluciones: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'devolucion' then ${cuentasCorrientes.monto} else 0 end), 0)`,
       totalReintegros: sql<number>`coalesce(sum(case when ${cuentasCorrientes.tipo} = 'reintegro' then ${cuentasCorrientes.monto} else 0 end), 0)`,
     })
@@ -3054,7 +3250,7 @@ export function getResumenCuentasCorrientes(): ResumenCuentasCorrientes {
   let clientesConDeuda = 0
 
   for (const fila of saldos.values()) {
-    const saldo = fila.totalCargos - fila.totalAbonos - fila.totalDevoluciones + fila.totalReintegros
+    const saldo = fila.totalCargos - fila.totalAbonos - fila.totalDevoluciones
     if (saldo > 0) {
       totalPorCobrar += saldo
       clientesConDeuda += 1
@@ -3122,24 +3318,71 @@ export function registrarAbono(input: AbonoInput): MovimientoCuentaCorriente {
       )
     }
 
-    /*
-      Va acá y no antes de abrir la transacción para que un cliente inexistente o
-      una deuda ya saldada reporten su propio error y no el de la caja. El
-      efectivo del abono entra a la gaveta, así que tiene que quedar atado a una
-      caja: sin `cajaId` el arqueo no lo contaría y el cierre mostraría un
-      faltante que sí tiene explicación.
-    */
-    if (input.metodo === 'efectivo' && input.cajaId == null) {
-      throw new Error('Un abono en efectivo necesita la caja abierta donde entra la plata')
+    if (input.ventaId != null || input.deudaId != null) {
+      const cargo = input.deudaId == null
+        ? null
+        : tx
+          .select({ id: cuentasCorrientes.id, tipo: cuentasCorrientes.tipo })
+          .from(cuentasCorrientes)
+          .where(and(
+            eq(cuentasCorrientes.id, input.deudaId),
+            eq(cuentasCorrientes.clienteId, input.clienteId),
+            eq(cuentasCorrientes.tipo, 'cargo'),
+          ))
+          .get()
+
+      if (input.deudaId != null && !cargo) {
+        throw new Error('La deuda seleccionada no pertenece a este cliente')
+      }
+
+      if (input.ventaId != null && cargo) {
+        const cargoDelTicket = tx
+          .select({ id: cuentasCorrientes.id })
+          .from(cuentasCorrientes)
+          .where(and(
+            eq(cuentasCorrientes.id, cargo.id),
+            eq(cuentasCorrientes.ventaId, input.ventaId),
+          ))
+          .get()
+        if (!cargoDelTicket) throw new Error('La deuda seleccionada no corresponde a ese ticket')
+      }
+
+      if (input.ventaId != null) {
+        const cargoTicket = tx
+          .select({ id: cuentasCorrientes.id })
+          .from(cuentasCorrientes)
+          .where(and(
+            eq(cuentasCorrientes.clienteId, input.clienteId),
+            eq(cuentasCorrientes.ventaId, input.ventaId),
+            eq(cuentasCorrientes.tipo, 'cargo'),
+          ))
+          .get()
+
+        if (!cargoTicket) throw new Error('El ticket no tiene una deuda asociada a este cliente')
+
+        const saldoTicket = aplicacionesFifoCuentaCorriente(tx, input.clienteId)
+          .deudaPorVenta.get(input.ventaId) ?? 0
+        if (saldoTicket <= 0) throw new Error('El ticket ya está saldado')
+        if (monto > saldoTicket + 0.001) {
+          throw new Error(`El abono supera la deuda del ticket, que es ${saldoTicket.toFixed(2)}`)
+        }
+      } else if (input.deudaId != null) {
+        const saldoDeuda = aplicacionesFifoCuentaCorriente(tx, input.clienteId)
+          .saldoPorCargo.get(input.deudaId) ?? 0
+        if (saldoDeuda <= 0) throw new Error('La deuda seleccionada ya está saldada')
+        if (monto > saldoDeuda + 0.001) {
+          throw new Error(`El abono supera la deuda seleccionada, que es ${saldoDeuda.toFixed(2)}`)
+        }
+      }
     }
 
-    return tx
+    const abono = tx
       .insert(cuentasCorrientes)
       .values({
         clienteId: input.clienteId,
         tipo: 'abono',
         monto,
-        ventaId: null,
+        ventaId: input.ventaId ?? null,
         metodo: input.metodo,
         cajaId: input.cajaId ?? null,
         nota: input.nota?.trim() || null,
@@ -3147,6 +3390,18 @@ export function registrarAbono(input: AbonoInput): MovimientoCuentaCorriente {
       })
       .returning()
       .get()
+
+    const ventasConCargo = tx
+      .select({ ventaId: cuentasCorrientes.ventaId })
+      .from(cuentasCorrientes)
+      .where(and(
+        eq(cuentasCorrientes.clienteId, input.clienteId),
+        eq(cuentasCorrientes.tipo, 'cargo'),
+      ))
+      .all()
+      .flatMap((cargo) => cargo.ventaId === null ? [] : [cargo.ventaId])
+    sincronizarEstadosCuentaCorriente(tx, [...new Set(ventasConCargo)])
+    return abono
   })
 
   return {

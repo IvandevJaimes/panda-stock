@@ -1,8 +1,61 @@
 export type TipoVenta = 'unidad' | 'caja' | 'combo'
 export type UnidadMedida = 'unidad' | 'ml' | 'g'
-export type EstadoVenta = 'completada' | 'anulada'
+export type EstadoVenta = 'pendiente' | 'completada' | 'anulada'
 export type EstadoCaja = 'abierta' | 'cerrada'
-export type MetodoPago = 'efectivo' | 'transferencia' | 'debito' | 'credito' | 'cuenta_corriente'
+export type ClaveProteccion =
+  | 'reportes'
+  | 'cuentasCorrientes'
+  | 'anularVentas'
+  | 'eliminarProductos'
+  | 'eliminarLotes'
+  | 'eliminarCategorias'
+  | 'eliminarMarcas'
+  | 'eliminarClientes'
+export type ProteccionesSeguridad = Record<ClaveProteccion, boolean>
+export const CLAVES_PROTECCION: readonly ClaveProteccion[] = [
+  'reportes',
+  'cuentasCorrientes',
+  'anularVentas',
+  'eliminarProductos',
+  'eliminarLotes',
+  'eliminarCategorias',
+  'eliminarMarcas',
+  'eliminarClientes',
+]
+export const PROTECCIONES_INICIALES: ProteccionesSeguridad = {
+  reportes: false,
+  cuentasCorrientes: false,
+  anularVentas: false,
+  eliminarProductos: false,
+  eliminarLotes: false,
+  eliminarCategorias: false,
+  eliminarMarcas: false,
+  eliminarClientes: false,
+}
+export type ErrorSeguridadCode = 'AUTHORIZATION_REQUIRED' | 'INVALID_PIN' | 'PIN_LOCKED'
+export type ResultadoSeguro<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: { code: ErrorSeguridadCode; message: string; retryAt?: number } }
+export type TipoDestinoCopias = 'extraible' | 'pc'
+
+export interface ConfiguracionCopias {
+  carpeta: string | null
+  carpetas: Record<TipoDestinoCopias, string | null>
+  automatica: boolean
+  tipoDestino: TipoDestinoCopias
+}
+
+export interface EstadoDestinoCopias {
+  disponible: boolean
+  mensaje: string | null
+}
+export type MetodoPago =
+  | 'efectivo'
+  | 'transferencia'
+  | 'qr'
+  | 'debito'
+  | 'credito'
+  | 'cuenta_corriente'
 export type TipoMovimientoCuentaCorriente = 'cargo' | 'abono' | 'devolucion' | 'reintegro'
 export type TipoTarifa = 'minorista' | 'mayoreo'
 export type TipoMovimientoStock = 'entrada' | 'venta' | 'ajuste_positivo' | 'ajuste_negativo' | 'merma' | 'devolucion'
@@ -12,13 +65,13 @@ export type Negocio = {
   id: number
   nombre: string | null
   logoPath: string | null
+  creadoEn: string | null
   actualizadoEn: string
 }
 
 export type NegocioInput = {
   nombre?: string | null
   logoPath?: string | null
-  password?: string
 }
 
 export type NegocioLogoUpload = {
@@ -191,6 +244,7 @@ export type CajaSummary = {
   totalEfectivo: number
   totalEgresosEfectivo: number
   totalTransferencia: number
+  totalQr?: number
   totalTarjeta: number
   /** Ventas del turno cobradas en cuenta corriente. No son plata en la gaveta. */
   totalCuentaCorriente: number
@@ -207,6 +261,8 @@ export type Venta = {
   impuesto: number
   total: number
   estado: EstadoVenta
+  motivoAnulacion?: string | null
+  anuladoEn?: string | null
   fechaHora: string
 }
 
@@ -257,7 +313,7 @@ export type VentaCompletaInput = {
   items: DetalleVentaInput[]
   pagos: PagoInput[]
   /**
-   * A quién se le fía. Solo se usa si algún pago viene como `cuenta_corriente`:
+   * Cliente asociado. Solo se usa si algún pago viene como `cuenta_corriente`:
    * sin cliente, ese pago es un cobro sin destinatario y `processSale` lo
    * rechaza.
    */
@@ -269,6 +325,22 @@ export type VentaResult = {
   ventaId: number
 }
 
+export type AnularVentaInput = {
+  ventaId: number
+  motivo: string
+  pin?: string
+}
+
+export type ResultadoAnulacion = {
+  ventaId: number
+  total: number
+  unidadesRestituidas: number
+  motivo: string
+  montoReintegrado: number
+  deudaCancelada: number
+  reintegros: Array<{ metodo: Exclude<MetodoPago, 'cuenta_corriente'>; monto: number }>
+}
+
 export type FiltrosVentas = {
   desde?: string
   hasta?: string
@@ -277,76 +349,9 @@ export type FiltrosVentas = {
   limit?: number
 }
 
-export type FiltrosDevoluciones = {
-  desde?: string
-  hasta?: string
-  buscar?: string
-  limit?: number
-  offset?: number
-}
-
-export type Pagina<T> = {
-  items: T[]
-  total: number
-}
-
-export type VentaDevolucionResumen = {
-  venta: Venta
-  clienteNombre: string | null
-  metodos: MetodoPago[]
-  unidades: number
-}
-
-export type VentaDevolucionDetalle = {
-  venta: Venta
-  clienteNombre: string | null
-  items: DetalleVenta[]
-  pagos: Pago[]
-}
-
-export type ProcesarDevolucionInput = {
-  pin: string
-  ventaId: number
-}
-
-export type Devolucion = {
-  id: number
-  ventaId: number
-  cajaId: number | null
-  fechaHora: string
-  total: number
-  costo: number
-  gananciaRevertida: number
-}
-
-export type LineaDevolucion = {
-  id: number
-  devolucionId: number
-  detalleVentaId: number
-  cantidad: number
-  importe: number
-  costo: number
-  gananciaRevertida: number
-  descripcionItem: string
-}
-
-export type ReintegroDevolucion = {
-  metodo: Exclude<MetodoPago, 'cuenta_corriente'>
-  monto: number
-}
-
-export type DevolucionCompleta = Devolucion & {
-  clienteNombre: string | null
-  deudaReducida: number
-  items: LineaDevolucion[]
-  reintegros: ReintegroDevolucion[]
-}
-
-export type ResultadoDevolucion = {
-  devolucionId: number
-  ventaId: number
-  total: number
-  gananciaRevertida: number
+export type CambiarProteccionesInput = {
+  protecciones: ProteccionesSeguridad
+  pin?: string
 }
 
 /**
@@ -383,13 +388,21 @@ export type VentaHistorial = Venta & {
   unidades: number
   /** Métodos usados, sin repetir. Una venta con pago mixto trae más de uno. */
   metodos: MetodoPago[]
+  /** Cliente asociado cuando el ticket incluye un cargo de cuenta corriente. */
+  clienteNombre: string | null
   items: VentaHistorialItem[]
 }
 
 export type VentaDetalle = {
   venta: Venta
-  items: DetalleVenta[]
+  items: Array<DetalleVenta & { imgPath: string | null }>
   pagos: Pago[]
+  clienteNombre: string | null
+  clienteNotas: string | null
+  empleadoNombre: string | null
+  totalCuentaCorriente: number
+  abonosCuentaCorriente: number
+  saldoCuentaCorriente: number
 }
 
 export type MovimientoStock = {
@@ -399,6 +412,8 @@ export type MovimientoStock = {
   ventaId: number | null
   tipo: TipoMovimientoStock
   cantidad: number
+  costoUnitarioReferencia: number | null
+  fuenteCostoMerma: 'lote' | 'referencia' | null
   stockAnterior: number | null
   stockPosterior: number | null
   motivo: string | null
@@ -436,22 +451,20 @@ export type CrearMovimientoInput = {
 
 export type FiltrosMovimientos = {
   productoId?: number
+  desde?: string
+  hasta?: string
   limit?: number
 }
 
-/**
- * Costo de mercadería vendida: `costo_unitario` congelado en la línea al vender,
- * no el costo actual del producto. Editar `productos.costo` después no
- * reescribe la historia, y no debe: un resultado histórico que cambia cuando
- * tocás el precio de compra no es un resultado.
- */
 export type VentaDiaria = {
   /** `YYYY-MM-DD` en hora local, que es como el usuario lee el calendario. */
   fecha: string
   ventas: number
+  /** Cantidad de abonos de cuenta corriente recibidos ese día. */
+  abonos: number
   unidades: number
+  /** Cobros y abonos netos de devoluciones y reintegros. */
   total: number
-  costo: number
 }
 
 export type ProductoRanking = {
@@ -460,8 +473,6 @@ export type ProductoRanking = {
   /** Unidades vendidas. No es la cantidad de ventas. */
   cantidad: number
   monto: number
-  costo: number
-  margen: number
 }
 
 /** Un tipo de movimiento con su conteo y las unidades que movió en el período. */
@@ -486,19 +497,23 @@ export type ResumenMovimientos = {
   porTipo: MovimientoPorTipo[]
 }
 
-/** Pérdida de un producto: cuántas unidades se perdieron y a qué costo. */
+/** Merma de un producto: unidades perdidas y su importe estimado. */
 export type ProductoPerdida = {
-  productoId: number | null
+  productoId: number
   nombre: string
   unidades: number
-  /**
-   * `productos.costo` actual, NO el costo histórico. `movimientos_stock` no
-   * congela el costo al momento de la merma, así que es el único dato disponible
-   * y hay que leerlo como "a lo que hoy cuesta", no como lo que se perdió en
-   * plata el día de la merma.
-   */
-  costoUnitario: number
+  unidadesSinValuar: number
+  mermasSinValuar: number
   perdido: number
+}
+
+export type FuenteCostoMerma = 'lote' | 'referencia' | 'sin_dato'
+
+export type MermaReporte = MovimientoStock & {
+  nombreProducto: string
+  costoUnitario: number | null
+  fuenteCosto: FuenteCostoMerma
+  perdidaEstimada: number | null
 }
 
 /**
@@ -511,7 +526,13 @@ export type ProductoPerdida = {
 export type ResumenPerdidas = {
   cantidadMermas: number
   unidadesPerdidas: number
+  cantidadSinValuar: number
+  unidadesSinValuar: number
+  mermasSinProducto: number
+  plataPorCostoLote: number
+  plataPorReferencia: number
   plataPerdida: number
+  mermas: MermaReporte[]
   porProducto: ProductoPerdida[]
 }
 
@@ -537,6 +558,8 @@ export type CorteCaja = {
  */
 export type ResumenCortes = {
   cantidad: number
+  cortesConDatos: number
+  sinDatosArqueo: number
   diferenciaTotal: number
   conDescuadre: number
   cortes: CorteCaja[]
@@ -551,36 +574,30 @@ export type ReportesSummary = {
     diferencia: number | null
     ventas: number
   }
+  /** Importe vendido neto de devoluciones; incluye los tickets a cuenta corriente. */
   totalVentas: number
+  /** Dinero cobrado en el período: pagos y abonos, menos devoluciones y reintegros. */
+  totalCobrado: number
   cantVentas: number
-  totalCosto: number
-  /** Margen bruto: `totalVentas - totalCosto`. No incluye gastos, que no se registran. */
-  resultado: number
   ventasPorMetodo: { metodo: MetodoPago; monto: number }[]
   productosMasVendidos: ProductoRanking[]
+  /** Productos ordenados por monto neto vendido. */
+  productosMayorIngreso: ProductoRanking[]
   /**
- * Solo los días que tuvieron ventas: el `GROUP BY` de la consulta no puede
- * inventar los huecos de un rango, porque el rango vive en el renderer. Quien
- * grafica tiene que densificar contra los `desde`/`hasta` del filtro.
+ * Solo los días que tuvieron ventas o movimientos de cobro: el `GROUP BY` de la
+ * consulta no puede inventar los huecos de un rango, porque el rango vive en el
+ * renderer. Quien grafica tiene que densificar contra los `desde`/`hasta`.
  */
   ventasPorDia: VentaDiaria[]
   movimientos: ResumenMovimientos
   perdidas: ResumenPerdidas
   cortes: ResumenCortes
-  devoluciones?: {
-    cantidad: number
-    unidades: number
-    total: number
-    costo: number
-    gananciaRevertida: number
-  }
-  ventasAnuladas?: { cantidad: number; monto: number }
 }
 
 export type FiltrosReportes = {
   desde?: string
   hasta?: string
-  /** Cuántos productos traer en el ranking. Por omisión, 5. */
+  /** Cuántos productos traer en cada ranking. Por omisión, 5. */
   topProductos?: number
 }
 
@@ -604,17 +621,20 @@ export type ClienteInput = {
 /**
  * Cliente con su saldo ya resuelto.
  *
- * El saldo viaja desglosado (cargos y abonos por separado) además de la suma:
- * la vista muestra las dos columnas y el total, y si solo mandáramos el saldo
- * no podría explicar de dónde sale.
+ * `totalAbonos` es neto: los reintegros revierten los abonos que se devolvieron.
+ * El saldo también descuenta las devoluciones aplicadas a cargos.
  */
 export type ClienteConSaldo = Cliente & {
   totalCargos: number
   totalAbonos: number
-  /** `totalCargos - totalAbonos`. Siempre >= 0: no se permiten sobrepagos. */
+  /** Saldo luego de aplicar abonos netos y devoluciones; nunca queda negativo. */
   saldo: number
   cantidadMovimientos: number
   ultimoMovimiento: string | null
+}
+
+export type MovimientoCuentaCorrienteItem = DetalleVenta & {
+  imgPath: string | null
 }
 
 export type MovimientoCuentaCorriente = {
@@ -631,6 +651,12 @@ export type MovimientoCuentaCorriente = {
   clienteNombre: string
   /** Total de la venta origen, cuando el cargo viene de una venta. */
   ventaTotal: number | null
+  /** Permite excluir anulaciones del listado de deudas cobrables sin ocultarlas del historial. */
+  ventaAnulada?: boolean
+  /** Saldo pendiente de este cargo después de aplicar abonos y devoluciones. */
+  saldoPendiente?: number
+  /** Productos congelados en el detalle de la venta que originó el cargo. */
+  items?: MovimientoCuentaCorrienteItem[]
   abonoOrigenId?: number | null
 }
 
@@ -657,7 +683,11 @@ export type AbonoInput = {
   clienteId: number
   monto: number
   metodo: MetodoPago
-  /** Gaveta donde entra la plata. El efectivo de un abono se suma al arqueo. */
+  /** Movimiento de deuda seleccionado; permite validar el tope en el main process. */
+  deudaId?: number | null
+  /** Ticket al que se imputa el cobro cuando se cobra una deuda de venta. */
+  ventaId?: number | null
+  /** Gaveta donde entra la plata cuando el control por turno está activo. */
   cajaId?: number | null
   nota?: string | null
 }

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { NavLink } from "react-router-dom";
 import {
   Eye,
+  ImagePlus,
   Moon,
   Package,
   Pencil,
@@ -26,11 +27,11 @@ import {
   DropdownMenuTrigger,
 } from "../ui/DropdownMenu";
 import { BusinessSetupModal } from "../../features/onboarding/BusinessSetupModal";
+import { BusinessLogoPicker } from "../../features/onboarding/BusinessLogoPicker";
 import { CajaControl } from "../../features/caja/CajaControl";
 import { NotificacionesDropdown } from "../../features/notificaciones/NotificacionesDropdown";
 import { ImageLightbox } from "../ui/ImageLightbox";
 import pandaStockLogo from "../../assets/panda-stock-logo.svg";
-import { toast } from "sonner";
 
 interface MainNavItem {
   to: string;
@@ -65,7 +66,8 @@ export function Header() {
 
   const isDark = theme === "dark";
   const hayNegocio = negocioNombre.length > 0 || negocioLogoUrl !== null;
-  const logoCaido = negocioLogoUrl !== null && logoFallidoUrl === negocioLogoUrl;
+  const logoCaido =
+    negocioLogoUrl !== null && logoFallidoUrl === negocioLogoUrl;
 
   return (
     <header className="flex h-18 shadow-md z-10 shrink-0 items-center gap-2 border-b border-slate-200 bg-white px-3 text-slate-900 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-200 md:gap-4 md:px-6 lg:gap-6">
@@ -94,40 +96,41 @@ export function Header() {
         {mainNavItems
           .filter(({ to }) => to !== "/accounts" || cuentaCorrienteHabilitada)
           .map(({ to, label, icon: Icon, bloqueado }) =>
-          bloqueado ? (
-            <Tooltip key={to} content="Próximamente">
-              <span
-                aria-disabled="true"
-                className={cn(
-                  "inline-flex cursor-not-allowed select-none items-center justify-center gap-2 rounded-full border border-transparent px-2.5 py-2 sm:px-4",
-                  "font-display text-sm font-medium text-slate-400",
-                  "dark:text-slate-600",
-                )}
-              >
-                <Icon size={17} className="shrink-0" />
-                <span className="hidden xl:inline">{label}</span>
-              </span>
-            </Tooltip>
-          ) : (
-            <Tooltip key={to} content={label}>
-              <NavLink
-                to={to}
-                className={({ isActive }) =>
-                  cn(
-                    "inline-flex items-center justify-center gap-2 rounded-full border px-2.5 py-2 sm:px-4",
-                    "font-display text-sm font-medium transition-colors duration-150",
-                    isActive
-                      ? "border-emerald-500/30 bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-400"
-                      : "border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/60 dark:hover:text-white",
-                  )
-                }
-              >
-                <Icon size={17} className="shrink-0" />
-                <span className="hidden xl:inline">{label}</span>
-              </NavLink>
-            </Tooltip>
-          ),
-        )}
+            bloqueado ? (
+              <Tooltip key={to} content="Próximamente">
+                <span
+                  aria-disabled="true"
+                  className={cn(
+                    "inline-flex cursor-not-allowed select-none items-center justify-center gap-2 rounded-full border border-transparent px-2.5 py-2 sm:px-4",
+                    "font-display text-sm font-medium text-slate-400",
+                    "dark:text-slate-600",
+                  )}
+                >
+                  <Icon size={17} className="shrink-0" />
+                  <span className="hidden xl:inline">{label}</span>
+                </span>
+              </Tooltip>
+            ) : (
+              <Tooltip key={to} content={label}>
+                <NavLink
+                  draggable={false}
+                  to={to}
+                  className={({ isActive }) =>
+                    cn(
+                      "inline-flex items-center justify-center gap-2 rounded-full border px-2.5 py-2 sm:px-4",
+                      "font-display text-sm font-medium transition-colors duration-150",
+                      isActive
+                        ? "border-emerald-500/30 bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-400"
+                        : "border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/60 dark:hover:text-white",
+                    )
+                  }
+                >
+                  <Icon size={17} className="shrink-0" />
+                  <span className="hidden xl:inline">{label}</span>
+                </NavLink>
+              </Tooltip>
+            ),
+          )}
       </nav>
 
       {/* ── Acciones ── */}
@@ -206,59 +209,58 @@ export function Header() {
             <Settings size={18} />
           </button>
         </Tooltip>
-           <div
-              aria-hidden="true"
-              className=" h-8 w-px shrink-0 bg-slate-200 dark:bg-slate-700/60 "
-            />
-               {/* Información del negocio */}
+
+        {/* Información del negocio */}
         {hayNegocio && (
           <>
-            <DropdownMenu placement="bottom-end">
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="Opciones del negocio"
-                  className="flex cursor-pointer items-center gap-2.5 rounded-xl px-1 py-1 transition-colors duration-150 hover:bg-slate-100 dark:hover:bg-slate-800/60"
-                >
-                  {negocioLogoUrl && !logoCaido ? (
-                    <img
-                      key={negocioLogoUrl}
-                      src={negocioLogoUrl}
-                      alt="Logo del negocio"
-                      onError={() => setLogoFallidoUrl(negocioLogoUrl)}
-                      draggable={false}
-                      className="h-15.5 w-15.5 shrink-0 rounded-full border border-slate-200 object-cover object-center dark:border-slate-700"
-                    />
-                  ) : (
-                    <span className="grid h-14 w-14 shrink-0 place-items-center rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                      <Store size={26} aria-hidden="true" />
-                    </span>
-                  )}
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent>
-                <DropdownMenuItem
-                  icon={<Eye size={16} />}
-                  onClick={() => {
-                    if (negocioLogoUrl) {
-                      setVerLogoAbierto(true);
-                    } else {
-                      toast.info("El negocio todavía no tiene un logo cargado");
-                    }
-                  }}
-                >
-                  Ver logo
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  icon={<Pencil size={16} />}
-                  onClick={() => setEditarNegocioAbierto(true)}
-                >
-                  Editar información
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-
-           
+            <BusinessLogoPicker>
+              {({ openFilePicker }) => (
+                <DropdownMenu placement="bottom-end">
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label="Opciones del negocio"
+                      className="flex cursor-pointer items-center gap-2.5 rounded-xl px-1 py-1 transition-colors duration-150 hover:bg-slate-100 dark:hover:bg-slate-800/60"
+                    >
+                      {negocioLogoUrl && !logoCaido ? (
+                        <img
+                          key={negocioLogoUrl}
+                          src={negocioLogoUrl}
+                          alt="Logo del negocio"
+                          onError={() => setLogoFallidoUrl(negocioLogoUrl)}
+                          draggable={false}
+                          className="h-15.5 w-15.5 shrink-0 rounded-full border border-slate-200 object-cover object-center dark:border-slate-700"
+                        />
+                      ) : (
+                        <span className="grid h-14 w-14 shrink-0 place-items-center rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                          <Store size={26} aria-hidden="true" />
+                        </span>
+                      )}
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent>
+                    <DropdownMenuItem
+                      icon={negocioLogoUrl ? <Eye size={16} /> : <ImagePlus size={16} />}
+                      onClick={() => {
+                        if (negocioLogoUrl) {
+                          setVerLogoAbierto(true);
+                        } else {
+                          openFilePicker();
+                        }
+                      }}
+                    >
+                      {negocioLogoUrl ? "Ver logo" : "Agregar logo"}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      icon={<Pencil size={16} />}
+                      onClick={() => setEditarNegocioAbierto(true)}
+                    >
+                      Editar información
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+            </BusinessLogoPicker>
           </>
         )}
       </div>
